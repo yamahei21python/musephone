@@ -1,0 +1,38 @@
+# --- ローカル作業データ（公開しない） ---------------------------------
+.workbuddy-ai/
+.DS_Store
+
+# --- 資格情報・実行時データ -------------------------------------------
+.env
+.env.*
+.auth_token
+.gemini_key
+.token
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.pcm
+*.zip
+__pycache__/
+*.pyc
+
+# --- 生成物 -----------------------------------------------------------
+# sync-pub.sh が pub/ へ複製する 3 ファイル。手編集禁止なので追跡しない。
+# pub/setup.sh だけは手書きの配備スクリプトなので追跡する。
+voice-conversation/voice-system/pub/relay.py
+voice-conversation/voice-system/pub/relay-run.sh
+voice-conversation/voice-system/pub/client.html
+
+# generate_clips.py（Gemini TTS）が生成する音声。再生成手順は README 参照。
+*.wav
+
+# --- 公開対象外の内部文書 ---------------------------------------------
+# 設計文書（README / DESIGN / 要件定義 / レビュー）は含めるが、
+# プロジェクト管理・調査メモ・下書きは含めない。
+dedicated-phone/jira/
+dedicated-phone/searches/
+voice-conversation/vad-research/
+voice-conversation/REPORT.md
+voice-conversation/v12-decision-brief-draft.md
+voice-conversation/gemini-connector/

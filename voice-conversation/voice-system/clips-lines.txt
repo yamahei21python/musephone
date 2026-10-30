@@ -1,0 +1,10 @@
+work	はい、確認しますね
+correct	はい、その通りです
+hold	はい、聞いています
+none	うん
+receipt	はい、承知しました
+receipt	少々お待ちください
+filler	ええと、確認しています
+filler	ただいま調べています
+done	お待たせしました
+error	すみません、うまくいきませんでした

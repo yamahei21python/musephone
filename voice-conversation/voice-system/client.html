@@ -1,0 +1,1101 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>音声会話（Muse）</title>
+<style>
+  body { font-family: sans-serif; margin: 0; background: #111; color: #eee; }
+  main { max-width: 480px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 18px; font-weight: normal; text-align: center; color: #bbb; }
+  #status { text-align: center; font-size: 22px; margin: 18px 0 6px; min-height: 30px; }
+  #substatus { text-align: center; color: #999; font-size: 13px; min-height: 18px; }
+  #callBtn { display: block; width: 120px; height: 120px; border-radius: 60px; border: none;
+             font-size: 17px; margin: 20px auto; color: #fff; background: #2e9e4f; }
+  #callBtn.on { background: #c0392b; }
+  #pttBtn { display: block; width: 100%; padding: 18px; font-size: 17px; border-radius: 10px;
+            border: 1px solid #555; background: #234; color: #eee; margin: 10px 0; }
+  #pttBtn.rec { background: #7a1f1f; }
+  section { margin-top: 22px; }
+  section h2 { font-size: 14px; color: #bbb; border-bottom: 1px solid #333; padding-bottom: 4px; }
+  input[type=text], textarea, select { width: 100%; box-sizing: border-box; padding: 10px; font-size: 16px;
+             background: #222; color: #eee; border: 1px solid #444; border-radius: 6px; }
+  button.small { padding: 8px 14px; font-size: 14px; border-radius: 6px; border: 1px solid #555;
+             background: #2a2a2a; color: #eee; margin-top: 8px; }
+  .card { background: #1c1c1c; border: 1px solid #333; border-radius: 8px; padding: 10px; margin: 8px 0; }
+  .card .meta { color: #888; font-size: 12px; }
+  .unread { border-color: #b58900; }
+  .panel { background: #1c1c1c; border: 1px solid #333; border-radius: 8px; padding: 12px; margin-top: 12px; }
+  .hidden { display: none; }
+  label { font-size: 13px; color: #999; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Muse 音声会話</h1>
+
+  <div id="setup" class="panel">
+    <div>初回設定: 端末トークン（VM の .auth_token の値）を入力してください。この端末内にだけ保存されます。</div>
+    <input type="text" id="tokenInput" placeholder="端末トークン" autocomplete="off">
+    <button class="small" id="saveToken">保存</button>
+  </div>
+
+  <div class="panel">
+    <label for="routeSelect">前端（切り替えは通話の合間にだけできます）</label>
+    <select id="routeSelect">
+      <option value="C">経路C: Gemini Live（既定）</option>
+      <option value="B">経路B: 自作（VM の STT＋相槌）</option>
+    </select>
+  </div>
+
+  <div id="status">待機</div>
+  <div id="substatus"></div>
+  <div id="micMeter" class="meta"></div>
+  <div class="meta">build: manual-6</div>
+  <button id="callBtn">通話開始</button>
+  <button id="micTest">マイク録音テスト（9秒・3方式）</button>
+
+  <section id="routeBPanel" class="hidden">
+    <h2>経路B: 話しかける</h2>
+    <button id="pttBtn">押して話す</button>
+    <div id="heard" class="card hidden"></div>
+  </section>
+
+  <section id="jobSection" class="hidden">
+    <h2>頼みごと（テキスト入力・確認用）</h2>
+    <textarea id="jobText" rows="2" placeholder="例: 今日の天気を調べて"></textarea>
+    <button class="small" id="sendJob">ジョブを送る</button>
+  </section>
+
+  <section id="resultSection" class="hidden">
+    <h2>結果</h2>
+    <div id="resultList"></div>
+  </section>
+
+  <section id="transcriptSection">
+    <h2>会話</h2>
+    <div class="meta">あなたが話した言葉は、ここに文字で表示されます（聞き取り確認つき）</div>
+    <div id="transcriptList"></div>
+  </section>
+</main>
+
+<script>
+/* 電話機の通話クライアント。設計は DESIGN.md を参照:
+ *   §3.1 状態機械 / §3.2 音声入力 / §3.3 音声出力 / §3.4 発話区間 / §6 診断
+ * このファイルは単体で配備される（setup.sh が1本落とし、relay が1本配る）。
+ * 依存ファイルを増やさないこと。AudioWorklet も blob URL で内蔵している。
+ */
+const $ = (id) => document.getElementById(id);
+// One-time setup link: a URL fragment (#...) may carry the device token.
+// Fragments are never sent to servers; store it locally and scrub the URL.
+// Only hex tokens are accepted, so an unrelated fragment (e.g. a restored
+// "#section") can never clobber a working token.
+if (/^[0-9a-f]{32,128}$/i.test(location.hash.slice(1))) {
+  localStorage.setItem("voiceDeviceToken", location.hash.slice(1));
+  history.replaceState(null, "", location.pathname);
+}
+let token = localStorage.getItem("voiceDeviceToken") || "";
+let inCall = false;
+let pollTimer = null;
+let route = localStorage.getItem("voiceRoute") || "C";
+$("routeSelect").value = route;
+let clips = [];  // array of {url, text}
+
+if (token) { $("setup").classList.add("hidden"); }
+$("saveToken").onclick = () => {
+  token = $("tokenInput").value.trim();
+  if (!token) return;
+  localStorage.setItem("voiceDeviceToken", token);
+  $("setup").classList.add("hidden");
+  loadClips();
+};
+$("routeSelect").onchange = () => {
+  route = $("routeSelect").value;
+  localStorage.setItem("voiceRoute", route);
+};
+
+async function api(path, method = "GET", body = null, rawBody = null) {
+  const opts = { method, headers: { "Authorization": "Bearer " + token } };
+  if (rawBody) { opts.body = rawBody; }
+  else if (body) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
+  let res;
+  try { res = await fetch(path, opts); }
+  catch (e) { return { status: 0, data: {} }; }  // network failure: callers branch on status
+  let data = {};
+  try { data = await res.json(); } catch (e) {}
+  return { status: res.status, data };
+}
+function setStatus(main, sub) {
+  $("status").textContent = main;
+  $("substatus").textContent = sub || "";
+}
+// Live transcription display: chunks of input/output transcription are
+// appended to the current speaker's line; a new line starts when the
+// speaker changes or the model's turn completes.
+let transcriptState = { who: null, body: null };
+function addTranscript(who, text) {
+  if (!text) return;
+  $("transcriptSection").classList.remove("hidden");
+  if (transcriptState.who !== who || !transcriptState.body) {
+    const card = document.createElement("div");
+    card.className = "card";
+    const label = document.createElement("div");
+    label.className = "meta";
+    label.textContent = who;
+    const body = document.createElement("div");
+    card.appendChild(label);
+    card.appendChild(body);
+    $("transcriptList").appendChild(card);
+    transcriptState = { who, body };
+  }
+  transcriptState.body.textContent += text;
+}
+function endTranscriptTurn() {
+  transcriptState = { who: null, body: null };
+}
+function speak(text) {
+  return new Promise((resolve) => {
+    try {
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = "ja-JP";
+      u.onend = () => resolve();
+      u.onerror = () => resolve();
+      speechSynthesis.speak(u);
+      setTimeout(resolve, 15000); // safety
+    } catch (e) { resolve(); }
+  });
+}
+async function playFiller(text) {
+  // Prefer a pre-generated clip if one matches; fall back to speechSynthesis.
+  const clip = clips.find((x) => x.text === text);
+  if (clip) {
+    try { await new Audio(clip.url).play(); return; } catch (e) {}
+  }
+  await speak(text);
+}
+async function loadClips() {
+  if (!token) return;
+  const m = await api("/clips/manifest");
+  if (m.status !== 200) return;
+  for (const c of (m.data.clips || [])) {
+    try {
+      const res = await fetch("/clips/" + c.file, { headers: { "Authorization": "Bearer " + token } });
+      const blob = await res.blob();
+      clips.push({ url: URL.createObjectURL(blob), text: c.text });
+    } catch (e) {}
+  }
+}
+loadClips();
+
+/* ---------------- Route C: Gemini Live over WebSocket ----------------
+   Flow (requirements v1.3 F12/G6): VM issues an ephemeral token with the
+   model/instructions/tools locked; this page connects directly to Google
+   (audio does not pass through the VM). tool_call is relayed into the VM
+   job queue, acked immediately, and results are injected later as client
+   content. The constrained endpoint + access_token form is the documented
+   ephemeral-token pattern; first live verification is Phase 0.5. */
+const live = {
+  ws: null, audioCtx: null, player: null,
+  micStream: null, micNode: null, micMode: null, sink: null,
+  // Fresh Live session per page load: resumption is only for reconnects
+  // within the same call. Restoring a handle across calls dragged stale
+  // session state (and its failures) into every new call.
+  handle: null,
+  model: null, reconnecting: false, gen: 0, openedAt: 0,
+};
+/* ==== BEGIN PURE =====================================================
+   Everything between the markers touches no DOM and no WebAudio object
+   it did not receive as an argument, so tests/test_client_pure.mjs can
+   execute this exact text in Node. The test reads it out of this file,
+   so what is tested is what ships. Keep it that way.
+   ===================================================================== */
+function f32ToI16(float32) {
+  const out = new Int16Array(float32.length);
+  for (let i = 0; i < float32.length; i++) {
+    const s = Math.max(-1, Math.min(1, float32[i]));
+    out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+  }
+  return out;
+}
+function bytesToB64(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 8192) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+  }
+  return btoa(bin);
+}
+function b64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+/* Connection state machine.
+ *
+ * Replaces the `live.closing` boolean, which had to be right in four
+ * places at once (connect, close, reconnect, onclose) and was the root of
+ * the "second call never reconnects" bug. Illegal transitions are ignored
+ * with a warning rather than thrown: on a phone an exception here is a
+ * dead call.
+ *
+ * `blocked` is the one rule that matters — once the user hangs up,
+ * nothing may reconnect on its own. The old code expressed that by
+ * resetting a flag in three places and hoping no path was missed.
+ */
+class CallStateMachine {
+  constructor(onWarn) {
+    this.state = "IDLE";   // IDLE | CONNECTING | LISTENING | SPEAKING | RECONNECTING
+    this.blocked = false;
+    this._warn = onWarn || function () {};
+  }
+  get live() { return this.state === "LISTENING" || this.state === "SPEAKING"; }
+  get canReconnect() {
+    return !this.blocked && (this.state === "CONNECTING" || this.live);
+  }
+  _to(next, legal) {
+    if (!legal) { this._warn("illegal " + next + " in " + this.state); return false; }
+    this.state = next;
+    return true;
+  }
+  /** Call button: clears the hang-up block, then connects. */
+  manualStart() {
+    this.blocked = false;
+    this.state = "IDLE";
+    return this.beginConnect();
+  }
+  beginConnect() {
+    if (this.blocked) { this._warn("connect while hung up"); return false; }
+    if (this.state !== "IDLE" && this.state !== "RECONNECTING") {
+      this._warn("connect in " + this.state);
+      return false;
+    }
+    this.state = "CONNECTING";
+    return true;
+  }
+  setupComplete() { return this._to("LISTENING", this.state === "CONNECTING"); }
+  responseStart() {
+    if (this.state === "SPEAKING") return true;   // one chunk of many
+    return this._to("SPEAKING", this.state === "LISTENING");
+  }
+  interrupted() { return this._to("LISTENING", this.state === "SPEAKING"); }
+  responseEnd() {
+    if (this.state === "LISTENING") return true;  // already back
+    return this._to("LISTENING", this.state === "SPEAKING");
+  }
+  connectionLost() {
+    if (this.state === "RECONNECTING") return true;
+    return this._to("RECONNECTING", this.canReconnect);
+  }
+  hangUp() {
+    this.blocked = true;
+    this.state = "IDLE";
+  }
+  /** No Live session (no token): jobs still work, audio does not. */
+  jobsOnly() {
+    if (this.blocked) return false;
+    this.state = "IDLE";
+    return true;
+  }
+}
+
+/* Gapless chunk scheduler for Live audio.
+ *
+ * Each chunk is scheduled to start where the previous one ends
+ * (`nextTime`), so consecutive chunks have no gap. `flush()` is the
+ * barge-in path: it detaches onended before stopping, so a flush never
+ * looks like a natural end of speech to the caller — the old inline
+ * version could not tell the two apart.
+ */
+class StreamPlayer {
+  constructor(ctx, deps) {
+    this.ctx = ctx;
+    this.scheduled = [];
+    this.nextTime = 0;
+    this.seq = 0;
+    this.leadSec = 0.05;          // start slightly ahead to absorb jitter
+    this.createSource = (deps && deps.createSource) ||
+      function () { return ctx.createBufferSource(); };
+    this.onplaystart = null;
+    this.onitemended = null;
+    this.onallended = null;
+  }
+  get pending() { return this.scheduled.length; }
+  get isPlaying() { return this.scheduled.length > 0; }
+  push(base64) {
+    const bytes = b64ToBytes(base64);
+    const n = Math.floor(bytes.length / 2);
+    if (!n) return -1;
+    const buffer = this.ctx.createBuffer(1, n, 24000);
+    const ch = buffer.getChannelData(0);
+    const view = new DataView(bytes.buffer, bytes.byteOffset, n * 2);
+    for (let i = 0; i < n; i++) ch[i] = view.getInt16(i * 2, true) / 32768;
+    const id = ++this.seq;
+    const now = this.ctx.currentTime || 0;
+    if (!this.nextTime) this.nextTime = now + this.leadSec;
+    const start = Math.max(this.nextTime, now);
+    const source = this.createSource();
+    source.buffer = buffer;
+    const entry = { id: id, source: source };
+    const self = this;
+    source.onended = function () {
+      if (self.scheduled.indexOf(entry) < 0) return;   // already flushed
+      self.scheduled = self.scheduled.filter(function (e) { return e !== entry; });
+      try { source.disconnect(); } catch (e) {}
+      if (!self.scheduled.length) self.nextTime = 0;
+      if (self.onitemended) self.onitemended(id);
+      if (!self.scheduled.length && self.onallended) self.onallended();
+    };
+    try { source.connect(this.ctx.destination); }
+    catch (e) { source.onended = null; return -1; }
+    source.start(start);
+    this.scheduled.push(entry);
+    this.nextTime = start + buffer.duration;
+    if (this.onplaystart) this.onplaystart(id);
+    return id;
+  }
+  flush() {
+    const entries = this.scheduled;
+    this.scheduled = [];
+    this.nextTime = 0;
+    for (let i = 0; i < entries.length; i++) {
+      const s = entries[i].source;
+      s.onended = null;
+      try { s.stop(); } catch (e) {}
+      try { s.disconnect(); } catch (e) {}
+    }
+  }
+}
+/* ==== END PURE ==== */
+
+/* Client diagnostics.
+ *
+ * The phone has no console an operator can read later, so close codes,
+ * the mic capture path and reconnect decisions are shipped to the relay,
+ * which appends them to relay.log. keepalive matters: the interesting
+ * event is the one produced by the page unloading on hang-up.
+ */
+function reportDiag(evt, fields) {
+  try {
+    if (!token) return;
+    fetch("/diag", {
+      method: "POST",
+      keepalive: true,
+      headers: { "Authorization": "Bearer " + token, "Content-Type": "application/json" },
+      body: JSON.stringify({ evt: evt, fields: fields || {} }),
+    }).catch(function () {});
+  } catch (e) {}
+}
+const callState = new CallStateMachine(function (msg) {
+  console.warn("[state] " + msg);
+  reportDiag("illegal_transition", { msg: msg, state: callState.state });
+});
+/** Bind the player to the current context, flushing any old one. */
+function ensurePlayer() {
+  const ctx = live.audioCtx;
+  if (!ctx || ctx.state === "closed") return null;
+  if (!live.player || live.player.ctx !== ctx) {
+    if (live.player) live.player.flush();
+    live.player = new StreamPlayer(ctx);
+  }
+  return live.player;
+}
+async function fetchLiveToken() {
+  let t = await api("/token/live", "POST", {});
+  if (t.status !== 200) {
+    // Relay origin: the queue cannot mint tokens, so the agent deposits
+    // them in the relay mailbox. Pick the next one up from there.
+    const p = await api("/token/pending", "GET");
+    if (p.status === 200 && p.data && p.data.token_name) {
+      t = { status: 200, data: { token_name: p.data.token_name, model: p.data.model || "gemini-3.8-live" } };
+    }
+  }
+  return t;
+}
+async function liveConnect(isReconnect = false) {
+  const gen = ++live.gen;
+  // The state machine is the single authority on "may we connect now".
+  // A manual start clears the hang-up block; a reconnect does not.
+  const allowed = isReconnect ? callState.beginConnect() : callState.manualStart();
+  if (!allowed) {
+    reportDiag("connect_refused", { reconnect: !!isReconnect, state: callState.state });
+    return false;
+  }
+  if (!isReconnect) live.parallelTested = false;
+  let t = await fetchLiveToken();
+  if (t.status !== 200 && isReconnect) {
+    // A reconnect consumes a fresh one-time token. If the mailbox is
+    // momentarily empty, wait for the next deposit instead of dropping
+    // to jobs-only mode (the keeper restocks every few minutes).
+    for (let i = 0; i < 12 && t.status !== 200; i++) {
+      if (!inCall) return false;
+      setStatus("再接続中", "音声トークンの補充を待っています");
+      await new Promise((r) => setTimeout(r, 5000));
+      if (!inCall) return false;
+      t = await fetchLiveToken();
+    }
+  }
+  if (t.status === 503) {
+    callState.jobsOnly();
+    reportDiag("token_unavailable", { status: 503, reconnect: !!isReconnect });
+    setStatus("通話中（ジョブのみ）", "Gemini キー未設定のため音声は未接続です");
+    return false;
+  }
+  if (t.status !== 200) {
+    callState.jobsOnly();
+    reportDiag("token_unavailable", { status: t.status, reconnect: !!isReconnect });
+    setStatus("通話中（ジョブのみ）", "音声トークンの取得に失敗しました");
+    return false;
+  }
+  live.model = t.data.model;
+  const tokenName = t.data.token_name;
+  const url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained?access_token=" + encodeURIComponent(tokenName);
+  live.ws = new WebSocket(url);
+  live.ws.onopen = () => {
+    live.openedAt = Date.now();
+    reportDiag("live_open", { gen: gen, reconnect: !!isReconnect,
+                              resumption: !!live.handle, state: callState.state });
+    // With an ephemeral (constrained) token, the model/instructions/tools
+    // are locked inside the token itself; the setup message must not
+    // repeat them. Only the resumption handle is ours to send.
+    const setup = {};
+    if (live.handle) setup.sessionResumption = { handle: live.handle };
+    live.ws.send(JSON.stringify({ setup: setup }));
+    setStatus("通話中", "Gemini Live に接続しました");
+    // Start the mic only after setupComplete: audio streamed before the
+    // session is fully set up may be discarded server-side. The timer
+    // covers a setupComplete message getting missed.
+    live.micPending = true;
+    setTimeout(() => {
+      if (live.micPending && inCall) {
+        live.micPending = false;
+        callState.setupComplete();   // setupComplete never arrived; proceed anyway
+        reportDiag("setup_timeout", { gen: gen, state: callState.state });
+        liveStartMic();
+      }
+    }, 3500);
+  };
+  live.ws.onmessage = async (ev) => {
+    // A superseded socket must not touch shared state: a late
+    // sessionResumptionUpdate would overwrite the live handle with a
+    // stale one, and late audio would play over the new session.
+    if (gen !== live.gen) return;
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch (e) { return; }
+    if (msg.sessionResumptionUpdate && msg.sessionResumptionUpdate.newHandle) {
+      live.handle = msg.sessionResumptionUpdate.newHandle;
+    }
+    if (msg.setupComplete) {
+      // State first, mic second: the timer path below may start the mic
+      // without ever seeing this message, and audio arriving while the
+      // machine still believes it is CONNECTING would be an illegal
+      // transition on every chunk.
+      callState.setupComplete();
+      reportDiag("setup_complete", { gen: gen, mic_pending: !!live.micPending,
+                                    ms: Date.now() - (live.openedAt || Date.now()) });
+      if (live.micPending) { live.micPending = false; liveStartMic(); }
+    }
+    if (msg.goAway) {
+      reportDiag("go_away", { gen: gen, state: callState.state });
+      setStatus("再接続中", "接続を更新しています");
+      liveReconnect();
+      return;
+    }
+    const sc = msg.serverContent;
+    if (sc) {
+      if (sc.interrupted) {
+        // Barge-in: stop everything scheduled right now. flush() detaches
+        // onended first, so this is not mistaken for the end of a turn.
+        callState.interrupted();
+        if (live.player) live.player.flush();
+        reportDiag("interrupted", { state: callState.state });
+      }
+      if (sc.inputTranscription && sc.inputTranscription.text) addTranscript("あなた", sc.inputTranscription.text);
+      if (sc.outputTranscription && sc.outputTranscription.text) addTranscript("Muse", sc.outputTranscription.text);
+      const parts = (sc.modelTurn && sc.modelTurn.parts) || [];
+      for (const p of parts) {
+        const mime = (p.inlineData && p.inlineData.mimeType) || "";
+        // Only audio parts are playable. Without this check any future
+        // inlineData payload (an image, say) would be fed to the decoder.
+        if (p.inlineData && p.inlineData.data && (!mime || mime.indexOf("audio") === 0)) {
+          const player = ensurePlayer();
+          if (player && player.push(p.inlineData.data) >= 0) callState.responseStart();
+        }
+      }
+      if (sc.turnComplete) { callState.responseEnd(); endTranscriptTurn(); }
+    }
+    if (msg.toolCall && msg.toolCall.functionCalls) {
+      for (const fc of msg.toolCall.functionCalls) {
+        if (fc.name === "delegate_job") {
+          const instruction = (fc.args && fc.args.instruction) || "";
+          const clientJobId = "live-" + Date.now() + "-" + Math.floor(Math.random() * 1e6);
+          await api("/jobs", "POST", { client_job_id: clientJobId, kind: "task", payload: { instruction } });
+          reportDiag("job_delegated", { client_job_id: clientJobId, chars: instruction.length });
+          if (live.ws && live.ws.readyState === 1) {
+            live.ws.send(JSON.stringify({ toolResponse: { functionResponses: [{
+              id: fc.id, name: fc.name,
+              response: { result: "受け付けました。結果が用意できたらお伝えします。" }
+            }] } }));
+          }
+        }
+      }
+    }
+  };
+  live.ws.onclose = (ev) => {
+    if (gen !== live.gen) return;
+    // The close code is the single most useful number when a call drops:
+    // 1000 = we closed it, 1006 = network died, 1011 = server gave up.
+    // It used to be thrown away, which is why dropped calls were
+    // indistinguishable from ones we ended ourselves.
+    const detail = {
+      code: ev ? ev.code : null,
+      reason: String((ev && ev.reason) || "").slice(0, 120),
+      wasClean: !!(ev && ev.wasClean),
+      state: callState.state,
+      ms: Date.now() - (live.openedAt || Date.now()),
+      reconnect: !!(inCall && !callState.blocked),
+    };
+    reportDiag("live_close", detail);
+    if (inCall && !callState.blocked) { setStatus("再接続中", ""); liveReconnect(); }
+  };
+  live.ws.onerror = (ev) => {
+    reportDiag("live_error", { gen: gen, state: callState.state,
+                              message: String((ev && ev.message) || "").slice(0, 120) });
+    setStatus("失敗", "Live 接続でエラーが発生しました");
+  };
+  return true;
+}
+function liveReconnect() {
+  if (live.reconnecting || callState.blocked || !inCall) return;
+  // connectionLost() returns false when there is nothing to lose (IDLE
+  // means jobs-only mode) — reconnecting from there would hijack a call
+  // the user deliberately started without audio.
+  if (!callState.connectionLost() && callState.state !== "RECONNECTING") {
+    reportDiag("reconnect_refused", { state: callState.state });
+    return;
+  }
+  live.reconnecting = true;
+  reportDiag("reconnect_start", { state: callState.state });
+  try { if (live.ws) live.ws.close(); } catch (e) {}
+  setTimeout(() => {
+    live.reconnecting = false;
+    // beginConnect() inside liveConnect re-checks `blocked`, so a hang-up
+    // during the 800 ms wait still wins.
+    if (inCall) liveConnect(true);
+  }, 800);
+}
+/* AudioWorklet source, carried as a string.
+ *
+ * Loaded from a blob: URL instead of a second .js file. The whole point
+ * of client.html is that one file is the deployment — setup.sh downloads
+ * it, the relay serves it, and there is nothing else to keep in sync.
+ * Splitting the worklet out would put that property at risk for no gain.
+ */
+const RECORDER_WORKLET_SRC = [
+  "class MuseRecorder extends AudioWorkletProcessor {",
+  "  constructor() {",
+  "    super();",
+  "    this.ratio = sampleRate / 16000;",
+  "    this.frac = 0;",
+  "    this.last = 0;",
+  "    this.buf = new Int16Array(3200);",
+  "    this.len = 0;",
+  "  }",
+  "  process(inputs) {",
+  "    const data = inputs[0] && inputs[0][0];",
+  "    if (!data || !data.length) return true;",
+  "    const n = data.length;",
+  "    const tmp = new Int16Array(Math.ceil(n / this.ratio) + 2);",
+  "    let ti = 0, pos = this.frac;",
+  "    while (pos < n && ti < tmp.length) {",
+  "      const i = pos | 0, t = pos - i;",
+  "      const s0 = i > 0 ? data[i - 1] : this.last;",
+  "      const s1 = data[i];",
+  "      let v = s0 + (s1 - s0) * t;",
+  "      v = v < -1 ? -1 : (v > 1 ? 1 : v);",
+  "      tmp[ti++] = v < 0 ? (v * 0x8000) | 0 : (v * 0x7fff) | 0;",
+  "      pos += this.ratio;",
+  "    }",
+  "    this.last = data[n - 1];",
+  "    this.frac = pos - n;",
+  "    for (let k = 0; k < ti; k++) {",
+  "      this.buf[this.len++] = tmp[k];",
+  "      if (this.len >= 1600) {",
+  "        this.port.postMessage(this.buf.slice(0, this.len));",
+  "        this.len = 0;",
+  "      }",
+  "    }",
+  "    return true;",
+  "  }",
+  "}",
+  "registerProcessor('muse-recorder', MuseRecorder);",
+].join("\n");
+
+/** Register the recorder worklet on this context once. False = unsupported. */
+async function addRecorderWorklet(ctx) {
+  if (!ctx.audioWorklet || !ctx.audioWorklet.addModule) return false;
+  if (ctx.__museRecorder) return true;
+  const url = URL.createObjectURL(new Blob([RECORDER_WORKLET_SRC], { type: "application/javascript" }));
+  try {
+    await ctx.audioWorklet.addModule(url);
+    ctx.__museRecorder = true;
+    return true;
+  } finally {
+    try { URL.revokeObjectURL(url); } catch (e) {}
+  }
+}
+
+async function liveStartMic() {
+  // Capture path. Two implementations, one contract: Int16 chunks of
+  // 16 kHz PCM pushed onto live.sendQueue.
+  //
+  //   worklet         - resamples on the audio thread and emits fixed
+  //                     100 ms chunks. Immune to main-thread jank, which
+  //                     is exactly what the old comment here was
+  //                     fighting: a ScriptProcessor callback competes
+  //                     with the WebSocket handler for the same thread
+  //                     and delivers 256 ms blocks.
+  //   scriptprocessor - fallback for a browser without audioWorklet.
+  //
+  // Device findings that still apply: NS off (it destroys consonants on
+  // this phone), AEC on (AEC off yields zeros), AGC on.
+  try { if (live.micNode) live.micNode.disconnect(); } catch (e) {}
+  try { if (live.sink) live.sink.disconnect(); } catch (e) {}
+  try { if (live.micStream) live.micStream.getTracks().forEach((t) => t.stop()); } catch (e) {}
+  if (live.sendTimer) { clearInterval(live.sendTimer); live.sendTimer = null; }
+  live.micNode = null; live.micStream = null; live.sink = null;
+  try { if (live.audioCtx && live.audioCtx.state !== "closed") await live.audioCtx.close(); } catch (e) {}
+  live.audioCtx = null;
+  try {
+    live.micStream = await navigator.mediaDevices.getUserMedia({ audio: {
+      echoCancellation: true, noiseSuppression: false, autoGainControl: true } });
+  } catch (e) {
+    reportDiag("mic_failed", { reason: String((e && e.name) || e).slice(0, 60) });
+    setStatus("失敗", "マイクを使えませんでした");
+    return;
+  }
+  try {
+    const st = live.micStream.getAudioTracks()[0].getSettings();
+    live.micSettings = `NS=${st.noiseSuppression} AEC=${st.echoCancellation} AGC=${st.autoGainControl}`;
+  } catch (e) { live.micSettings = "設定不明"; }
+  live.tee = []; live.teeBytes = 0;
+  live.sendQueue = [];
+  live.audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+  if (live.audioCtx.state === "suspended") { try { await live.audioCtx.resume(); } catch (e) {} }
+  // A fresh context orphans the player; rebind before any audio lands.
+  ensurePlayer();
+  const src = live.audioCtx.createMediaStreamSource(live.micStream);
+  live.micCallbacks = 0; live.framesSent = 0; live.peak = 0;
+
+  let node = null;
+  let mode = "scriptprocessor";
+  try {
+    if (await addRecorderWorklet(live.audioCtx)) {
+      node = new AudioWorkletNode(live.audioCtx, "muse-recorder");
+      node.port.onmessage = (e) => {
+        if (!e.data || !e.data.length) return;
+        live.micCallbacks = (live.micCallbacks || 0) + 1;
+        live.sendQueue.push(e.data);
+      };
+      // A silent sink keeps the graph being pulled. Connecting straight
+      // to destination would monitor the mic back into the earpiece.
+      const sink = live.audioCtx.createGain();
+      sink.gain.value = 0;
+      node.connect(sink);
+      sink.connect(live.audioCtx.destination);
+      live.sink = sink;
+      mode = "worklet";
+    }
+  } catch (e) {
+    reportDiag("worklet_failed", { reason: String((e && e.name) || e).slice(0, 60) });
+    node = null;
+  }
+  if (!node) {
+    node = live.audioCtx.createScriptProcessor(4096, 1, 1);
+    node.onaudioprocess = (e) => {
+      live.micCallbacks = (live.micCallbacks || 0) + 1;
+      live.sendQueue.push(f32ToI16(e.inputBuffer.getChannelData(0)));
+    };
+    node.connect(live.audioCtx.destination);
+  }
+  live.micNode = node;
+  live.micMode = mode;
+  reportDiag("mic_start", { mode: mode, rate: live.audioCtx.sampleRate,
+                            settings: live.micSettings });
+
+  if (live.meterTimer) clearInterval(live.meterTimer);
+  live.meterTimer = setInterval(() => {
+    const el = $("micMeter");
+    if (el) el.textContent = `診断: ${callState.state}/${live.micMode} ${live.audioCtx ? live.audioCtx.sampleRate : ""}Hz 入力=${live.micCallbacks || 0} 送信=${live.framesSent || 0} レベル=${Math.round((live.peak || 0) * 100)}% 発話=${live.activity ? "中" : "-"} ${live.micSettings || ""}`;
+    live.peak = 0;
+  }, 700);
+
+  // Manual activity mode (server VAD disabled in the token config — it
+  // never fired on this phone's call audio, even at HIGH sensitivity,
+  // while manual signalling works: verified by replay, 2026-10-29).
+  //
+  // Thresholds are in *samples*, not frames. The old code counted 256 ms
+  // ScriptProcessor blocks, so dropping in 100 ms worklet chunks would
+  // have silently cut the 15 s utterance cap to 5.8 s.
+  const PREROLL_MAX = 8000;     // 0.5 s of pre-roll travels with activityStart
+  const SILENCE_END = 20800;    // 1.3 s of quiet closes the turn
+  const TURN_MAX = 240000;      // 15 s cap keeps long utterances transcribing
+  live.activity = false;
+  live.preRoll = [];
+  live.preRollSamples = 0;
+  live.silSamples = 0;
+  live.turnSamples = 0;
+  const framePeak = (i16) => {
+    let p = 0;
+    for (let i = 0; i < i16.length; i += 16) {
+      const a = Math.abs(i16[i]) / 32768;
+      if (a > p) p = a;
+    }
+    return p;
+  };
+  const wsSend = (obj) => {
+    if (live.ws && live.ws.readyState === 1) live.ws.send(JSON.stringify(obj));
+  };
+  const sendFrame = (i16, p) => {
+    if (p > (live.peak || 0)) live.peak = p;
+    const pcm = new Uint8Array(i16.buffer, i16.byteOffset, i16.byteLength);
+    if (live.tee) {
+      live.tee.push(pcm.slice()); live.teeBytes += pcm.length;
+      while (live.teeBytes > 224000 && live.tee.length > 1) {
+        live.teeBytes -= live.tee[0].length; live.tee.shift();
+      }
+    }
+    if (live.ws && live.ws.readyState === 1) {
+      live.ws.send(JSON.stringify({ realtimeInput: { audio: { data: bytesToB64(pcm), mimeType: "audio/pcm;rate=16000" } } }));
+      live.framesSent = (live.framesSent || 0) + 1;
+    }
+  };
+  live.sendTimer = setInterval(() => {
+    if (!live.sendQueue || !live.sendQueue.length) return;
+    const frames = live.sendQueue.splice(0, live.sendQueue.length);
+    for (const i16 of frames) {
+      const p = framePeak(i16);
+      if (!live.activity) {
+        live.preRoll.push(i16);
+        live.preRollSamples += i16.length;
+        while (live.preRoll.length > 1 &&
+               live.preRollSamples - live.preRoll[0].length >= PREROLL_MAX) {
+          live.preRollSamples -= live.preRoll.shift().length;
+        }
+        // Echo guard: never open a turn while our own voice is playing.
+        const playing = live.player && live.player.isPlaying;
+        if (!playing && p > 0.10) {
+          wsSend({ realtimeInput: { activityStart: {} } });
+          live.activity = true;
+          live.silSamples = 0;
+          live.turnSamples = 0;
+          for (const f of live.preRoll) sendFrame(f, framePeak(f));
+          live.preRoll = [];
+          live.preRollSamples = 0;
+        }
+      } else {
+        sendFrame(i16, p);
+        live.turnSamples += i16.length;
+        if (p < 0.04) live.silSamples += i16.length; else live.silSamples = 0;
+        if (live.silSamples >= SILENCE_END || live.turnSamples >= TURN_MAX) {
+          wsSend({ realtimeInput: { activityEnd: {} } });
+          live.activity = false;
+          live.preRoll = [];
+          live.preRollSamples = 0;
+        }
+      }
+    }
+  }, 120);
+  src.connect(live.micNode);
+}
+function liveInjectResult(text) {
+  if (!live.ws || live.ws.readyState !== 1) return false;
+  try {
+    live.ws.send(JSON.stringify({ clientContent: {
+      turns: [{ role: "user", parts: [{ text: "（ジョブ結果）" + text }] }], turnComplete: true } }));
+    return true;
+  } catch (e) { return false; }
+}
+function liveClose() {
+  live.gen++;
+  // Block before anything else: a close event raised below must not be
+  // mistaken for a dropped connection and trigger a reconnect.
+  callState.hangUp();
+  reportDiag("hangup", { state: callState.state });
+  if (live.activity && live.ws && live.ws.readyState === 1) {
+    try { live.ws.send(JSON.stringify({ realtimeInput: { activityEnd: {} } })); } catch (e) {}
+    live.activity = false;
+  }
+  if (live.meterTimer) { clearInterval(live.meterTimer); live.meterTimer = null; }
+  if (live.sendTimer) { clearInterval(live.sendTimer); live.sendTimer = null; }
+  if (live.player) live.player.flush();
+  try { if (live.micNode) live.micNode.disconnect(); } catch (e) {}
+  try { if (live.sink) live.sink.disconnect(); } catch (e) {}
+  try { if (live.audioCtx) live.audioCtx.close(); } catch (e) {}
+  try { if (live.micStream) live.micStream.getTracks().forEach((t) => t.stop()); } catch (e) {}
+  try { if (live.ws) live.ws.close(); } catch (e) {}
+  live.ws = null;
+  live.audioCtx = null;
+  live.sink = null;
+  live.player = null;
+  live.handle = null;
+}
+
+/* ---------------- Route B: utterance upload -> STT/aizuchi --------- */
+let recCtx = null, recStream = null, recChunks = [], recording = false;
+async function recStart() {
+  recStream = await navigator.mediaDevices.getUserMedia({ audio: {
+    echoCancellation: true, noiseSuppression: false, autoGainControl: true } });
+  recCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+  const src = recCtx.createMediaStreamSource(recStream);
+  const node = recCtx.createScriptProcessor(4096, 1, 1);
+  recChunks = [];
+  node.onaudioprocess = (e) => { if (recording) recChunks.push(new Float32Array(e.inputBuffer.getChannelData(0))); };
+  src.connect(node); node.connect(recCtx.destination);
+  recCtx._node = node;
+}
+function recStopToWav() {
+  const total = recChunks.reduce((a, c) => a + c.length, 0);
+  const flat = new Float32Array(total);
+  let off = 0;
+  for (const c of recChunks) { flat.set(c, off); off += c.length; }
+  const i16 = f32ToI16(flat);
+  const buf = new ArrayBuffer(44 + i16.length * 2);
+  const v = new DataView(buf);
+  const wstr = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  wstr(0, "RIFF"); v.setUint32(4, 36 + i16.length * 2, true); wstr(8, "WAVEfmt ");
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, 16000, true); v.setUint32(28, 32000, true); v.setUint16(32, 2, true);
+  v.setUint16(34, 16, true); wstr(36, "data"); v.setUint32(40, i16.length * 2, true);
+  new Int16Array(buf, 44).set(i16);
+  recStream.getTracks().forEach((t) => t.stop());
+  recCtx.close();
+  return new Blob([buf], { type: "audio/wav" });
+}
+$("pttBtn").onpointerdown = async (e) => {
+  e.preventDefault();
+  if (recording) return;
+  try { $("pttBtn").setPointerCapture(e.pointerId); } catch (err) {}
+  recording = true;
+  $("pttBtn").classList.add("rec");
+  $("pttBtn").textContent = "聞き取り中… 離すと送信";
+  try {
+    await recStart();
+  } catch (err) {
+    recording = false;
+    $("pttBtn").classList.remove("rec");
+    $("pttBtn").textContent = "押して話す";
+    setStatus("失敗", "マイクを使えませんでした");
+  }
+};
+async function pttFinish() {
+  if (!recording) return;
+  recording = false;
+  $("pttBtn").classList.remove("rec");
+  $("pttBtn").textContent = "押して話す";
+  if (!recCtx) return;
+  const wav = recStopToWav();
+  setStatus("認識中", "");
+  const r = await api("/voice/utterance", "POST", null, wav);
+  if (r.status !== 200) { setStatus("失敗", "音声を処理できませんでした"); return; }
+  const heard = $("heard");
+  heard.classList.remove("hidden");
+  heard.textContent = r.data.text ? ("聞き取り: " + r.data.text) : "聞き取れませんでした";
+  if (r.data.filler) await playFiller(r.data.filler);
+  setStatus("通話中", r.data.job_id ? "ジョブを受け付けました" : "");
+  refresh();
+}
+$("pttBtn").onpointerup = pttFinish;
+$("pttBtn").onpointercancel = pttFinish;
+
+/* ---------------- Call lifecycle / results loop --------------------- */
+function primeAudio() {
+  // Chrome's autoplay policy: an AudioContext created outside a user
+  // gesture starts "suspended" and stays silent — no mic frames leave
+  // and no playback is heard. Create/resume the context here, inside
+  // the call-button tap, and let the Live pipeline reuse it.
+  // ONE shared 16 kHz context for mic AND playback: the earlier
+  // two-context design (16 kHz mic + 24 kHz playback) produced mic
+  // frames that Live silently rejected, while a single-context
+  // capture (the mic test) was accepted — verified by replaying both
+  // frame sets through Live from the VM (2026-10-29). Playback
+  // buffers are created at 24 kHz and the source node resamples.
+  try {
+    if (!live.audioCtx || live.audioCtx.state === "closed") live.audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+    if (live.audioCtx.state === "suspended") live.audioCtx.resume();
+    ensurePlayer();
+  } catch (e) {}
+}
+$("callBtn").onclick = async () => {
+  if (!token) { setStatus("設定が必要です", "先に端末トークンを保存してください"); return; }
+  if (!inCall) {
+    setStatus("接続中", "");
+    const s = await api("/session/start", "POST", {});
+    if (s.status !== 201) { setStatus("失敗", "セッションを開始できませんでした"); return; }
+    inCall = true;
+    $("routeSelect").disabled = true;
+    $("callBtn").textContent = "通話終了";
+    $("callBtn").classList.add("on");
+    $("jobSection").classList.remove("hidden");
+    $("resultSection").classList.remove("hidden");
+    if (route === "C") {
+      $("routeBPanel").classList.add("hidden");
+      primeAudio();
+      await liveConnect();
+      if (teeTimer) clearInterval(teeTimer);
+      teeTimer = setInterval(uploadTee, 8000);
+    } else {
+      $("routeBPanel").classList.remove("hidden");
+      setStatus("通話中", "経路B（VM の STT＋相槌）");
+    }
+    pollTimer = setInterval(refresh, 3000);
+    refresh();
+  } else {
+    if (teeTimer) { clearInterval(teeTimer); teeTimer = null; }
+    if (route === "C") { uploadTee(); liveClose(); }
+    const s = await api("/session/stop", "POST", { reason: "call_end" });
+    inCall = false;
+    $("routeSelect").disabled = false;
+    $("callBtn").textContent = "通話開始";
+    $("callBtn").classList.remove("on");
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    const kept = s.data.unread_results_retained || 0;
+    setStatus("待機", kept > 0 ? `未読結果が ${kept} 件残っています` : "");
+  }
+};
+let dbgRec = null;
+// One 9-second recording sweeping three getUserMedia processing
+// variants (3 s each), so the intelligible one can be identified from
+// a single upload: A=noiseSuppression off, B=autoGainControl off,
+// C=echoCancellation off. Fully-processed capture came back garbled on
+// this device and fully-raw capture came back all zeros.
+async function captureVariant(constraints, chunks) {
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: constraints });
+  const ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+  if (ctx.state === "suspended") { try { await ctx.resume(); } catch (e) {} }
+  const src = ctx.createMediaStreamSource(stream);
+  const node = ctx.createScriptProcessor(4096, 1, 1);
+  node.onaudioprocess = (e) => { chunks.push(f32ToI16(e.inputBuffer.getChannelData(0))); };
+  src.connect(node); node.connect(ctx.destination);
+  await new Promise((r) => setTimeout(r, 3000));
+  try { node.disconnect(); } catch (e) {}
+  stream.getTracks().forEach((t) => t.stop());
+  try { ctx.close(); } catch (e) {}
+}
+$("micTest").onclick = async () => {
+  if (dbgRec) return;
+  dbgRec = true;
+  setStatus("録音中", "9秒間、話し続けてください（3秒ごとに方式が変わります）");
+  const chunks = [];
+  try {
+    await captureVariant({ echoCancellation: true, noiseSuppression: false, autoGainControl: true }, chunks);
+    await captureVariant({ echoCancellation: true, noiseSuppression: true, autoGainControl: false }, chunks);
+    await captureVariant({ echoCancellation: false, noiseSuppression: true, autoGainControl: true }, chunks);
+    let total = 0; for (const c of chunks) total += c.length;
+    const pcm = new Int16Array(total);
+    let off = 0; for (const c of chunks) { pcm.set(c, off); off += c.length; }
+    const bytes = new Uint8Array(pcm.buffer);
+    const r = await api("/debug/pcm", "POST", null, bytes);
+    if (r.status === 404) {
+      // Only the relay stores debug audio; the queue has no such route.
+      setStatus("未対応", "この録音テストは中継（relay）経由でのみ使えます");
+    } else {
+      setStatus(r.status === 200 ? "送信完了" : "送信失敗",
+                `マイク録音 ${bytes.length} バイト（3方式）`);
+    }
+  } catch (e) {
+    setStatus("失敗", "マイク録音テストを開始できませんでした");
+  }
+  dbgRec = null;
+};
+$("sendJob").onclick = async () => {
+  const text = $("jobText").value.trim();
+  if (!text) return;
+  const clientJobId = "phone-" + Date.now() + "-" + Math.floor(Math.random() * 1e6);
+  const r = await api("/jobs", "POST", { client_job_id: clientJobId, kind: "task", payload: { instruction: text } });
+  if (r.status === 201 || r.status === 200) { $("jobText").value = ""; refresh(); }
+  else if (r.status === 423) { setStatus("停止中", "新規ジョブは受け付けていません"); }
+  else { setStatus("失敗", "ジョブを送れませんでした"); }
+};
+const spokenResults = new Set();
+/* Hearing check: the live mic frames are tee'd into a rolling buffer,
+ * uploaded every 8 s, transcribed on the VM, and the text is published
+ * back — so the user can SEE what was heard even if Live stays silent. */
+let teeTimer = null, lastTranscriptId = null;
+async function uploadTee() {
+  if (!live.tee || !live.tee.length) return;
+  // Take the buffer synchronously and reset it: frames captured while the
+  // POST is in flight must land in the next batch. Re-sending the whole
+  // rolling window every 8 s made the VM re-transcribe audio it had
+  // already displayed (each new frame changed the hash).
+  const frames = live.tee;
+  live.tee = [];
+  live.teeBytes = 0;
+  let total = 0; for (const c of frames) total += c.length;
+  if (total < 16000) {  // under ~0.5 s: keep it for the next round
+    for (const c of frames) { live.tee.push(c); live.teeBytes += c.length; }
+    return;
+  }
+  const all = new Uint8Array(total);
+  let off = 0; for (const c of frames) { all.set(c, off); off += c.length; }
+  await api("/debug/pcm", "POST", null, all);
+}
+async function pollTranscript() {
+  const r = await api("/transcript", "GET");
+  if (r.status === 200 && r.data && r.data.text && r.data.id !== lastTranscriptId) {
+    lastTranscriptId = r.data.id;
+    addTranscript("あなた（聞き取り）", r.data.text);
+    endTranscriptTurn();
+  }
+}
+async function refresh() {
+  if (!token) return;
+  if (inCall && route === "C") pollTranscript();
+  const s = await api("/status");
+  if (s.status !== 200) return;
+  const counts = s.data.counts || {};
+  const working = (counts.queued || 0) + (counts.claimed || 0);
+  if (inCall) {
+    if (s.data.stopped) setStatus("停止中", "");
+    else if (working > 0) setStatus("作業中", `処理中のジョブ: ${working} 件`);
+  }
+  const u = await api("/results/unread");
+  if (u.status !== 200) return;
+  const results = u.data.results || [];
+  renderResults(results);
+  // Deliver results exactly once (R1): Route C injects into Live, Route B speaks.
+  for (const r of results) {
+    if (spokenResults.has(r.result_id)) continue;
+    const text = (r.result && r.result.text) ? r.result.text : "";
+    if (!text) continue;
+    if (inCall && route === "C") {
+      if (liveInjectResult(text)) {
+        spokenResults.add(r.result_id);
+        await api("/results/" + r.result_id + "/ack", "POST", {});
+      }
+    } else if (inCall && route === "B") {
+      spokenResults.add(r.result_id);
+      await speak(text);
+      await api("/results/" + r.result_id + "/ack", "POST", {});
+    }
+  }
+}
+function renderResults(results) {
+  const box = $("resultList");
+  box.innerHTML = "";
+  for (const r of results) {
+    const div = document.createElement("div");
+    div.className = "card unread";
+    const p = document.createElement("div");
+    p.textContent = (r.result && r.result.text) ? r.result.text : JSON.stringify(r.result || {});
+    const meta = document.createElement("div"); meta.className = "meta";
+    meta.textContent = "依頼: " + (r.payload.instruction || "");
+    const btn = document.createElement("button"); btn.className = "small"; btn.textContent = "確認済みにする";
+    btn.onclick = async () => { spokenResults.add(r.result_id); await api("/results/" + r.result_id + "/ack", "POST", {}); refresh(); };
+    div.appendChild(p); div.appendChild(meta); div.appendChild(btn);
+    box.appendChild(div);
+  }
+}
+</script>
+</body>
+</html>

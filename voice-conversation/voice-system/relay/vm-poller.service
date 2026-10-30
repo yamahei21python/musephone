@@ -1,0 +1,14 @@
+[Unit]
+Description=Voice system relay-queue sync poller
+After=network.target voice-queue.service
+Wants=voice-queue.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/user/workspace/voice-system/relay
+ExecStart=/usr/bin/python3 /home/user/workspace/voice-system/relay/vm_poller.py --interval 5
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

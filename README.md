@@ -1,0 +1,102 @@
+# musephone
+
+自宅の**専用 Android 端末**を、リモートの VM から操作するための基盤と、その端末を
+「電話」として使うための**音声会話システム**。クラウドの月額課金なしで、OSS と
+無料枠だけで組むことを目標にしている。
+
+*English: a self-hosted bridge that drives a spare Android phone over ADB through a
+Tailscale tailnet, plus a phone-style voice conversation system on top of it
+(Gemini Live for the ears and mouth, a job queue on the VM for the brain).*
+
+> **注意**: このリポジトリは特定の個人環境で動かした構成の記録です。IP・パス・
+> 承認リンク等は `<VM_IP>` のようなプレースホルダに置換してあります。そのままでは
+> 動かないので、自分の環境の値に置き換えてください。
+
+---
+
+## 構成
+
+2つのサブシステムは独立して動くが、後者が前者の上に乗っている。
+
+```
+┌─ dedicated-phone/ ───────────────────────────────────────────┐
+│  専用端末（Android）                                          │
+│    ↑ ADB over Tailscale                                      │
+│    │   adb は HTTP CONNECT を話せないので、TCP フォワーダが    │
+│    │   127.0.0.1:15555 → tailnet プロキシ(3130) → 端末:5555   │
+│  [VM] phone.py / forwarder.py / watchdog.py                   │
+│    ├ 画面の読み取りは OCR ではなく uiautomator dump            │
+│    ├ 操作できるアプリは許可リスト制（X / 設定 / Tailscale）    │
+│    └ 操作数と時間の上限で自動停止（AUTO-STOP）                 │
+└──────────────────────────────────────────────────────────────┘
+
+┌─ voice-conversation/ ────────────────────────────────────────┐
+│  [端末ブラウザ] client.html                                   │
+│    ├ 耳と口 ──────────────► Gemini Live（Google 直結）         │
+│    │                         音声は VM を通らない              │
+│    └ 台帳と制御 ──► [relay] ──► [queue_server] ──► [worker]    │
+│                      端末          VM              VM         │
+└──────────────────────────────────────────────────────────────┘
+```
+
+**なぜ二層なのか**: 通話の遅延を Google 側だけに閉じ込め、重い処理（STT・検索・
+端末操作）は VM のジョブキューに逃がすため。Live の `tool_call` を受けたら即座に
+「受け付けました」と返し、結果は後から `clientContent` で注入する。
+
+---
+
+## 中身
+
+| パス | 内容 |
+|---|---|
+| `dedicated-phone/` | ADB 越しの端末操作。`phone.py`（操作）、`forwarder.py`（CONNECT 中継）、`watchdog.py`（監視）、`posts_lib.py` / `x_search.py`（X の収集） |
+| `voice-conversation/voice-system/` | 音声会話の本体。`queue_server.py`（台帳）、`relay/relay.py`（端末側の中継）、`client.html`（通話クライアント）、`voice_worker.py`（STT＋相槌） |
+| `voice-conversation/live-test/` | Gemini Live の挙動を確かめた使い捨てプローブ群。設計判断の根拠がここにある |
+| `voice-conversation/stt-test/` | STT のベンチマーク |
+| `REVIEW-20261030.md` | 全ファイル精読による棚卸し。バグ 22 件・不要ファイル 14 件・改善提案 15 件と、その対応結果 |
+| `voice-conversation/voice-system/DESIGN.md` | § 番号つき設計。各ソース冒頭から `DESIGN.md §3.2` のように逆参照している |
+
+---
+
+## 動かす（概要）
+
+```sh
+# 1. 端末側（Termux）: 中継サーバを置く
+curl -sO <VM のキュー>/pub/setup.sh && BASE=<VM のキュー> bash setup.sh
+
+# 2. VM 側: 台帳サービス
+cd voice-conversation/voice-system
+echo "$(openssl rand -hex 32)" > .auth_token && chmod 600 .auth_token
+bash install-service.sh          # voice-queue.service (既定 :8765)
+
+# 3. テスト（ネットワーク・実機不要）
+./tests/run-tests.sh
+```
+
+`live_config.json` にモデル ID・システム指示・ツール定義を置く（コードに直書きしない）。
+Gemini の API キーは環境変数 `GEMINI_API_KEY` か `.gemini_key`（600 権限）から読む。
+
+配備物の生成は `./sync-pub.sh`。`pub/` の 3 ファイルは生成物なので追跡していない。
+
+音声クリップ（`clips/*.wav`）は `python3 generate_clips.py` で再生成する。リポジトリには
+含めていない。
+
+---
+
+## このリポジトリに含めていないもの
+
+- 資格情報（`.auth_token` / `.gemini_key` / `.token` / `.env`）と SQLite の実データ
+- 生成された音声ファイル（`*.wav`）
+- プロジェクト管理（Jira チケット）、調査メモ、下書き
+
+## セキュリティ上の前提
+
+- ADB は端末の全権。tailnet 内に限定し、第三者と共有しないこと
+- 台帳サービスは全エンドポイントで Bearer 認証。`/health` と `/client` のみ公開
+- 中継はトークン未設定時に全保護エンドポイントを拒否する（fail-closed）
+- 診断ログは資格情報らしいキーを書く前にマスクする（`diag.py`）
+
+## ライセンス
+
+ライセンスは付与していません（All rights reserved）。参照・学習のため公開しています。
+再利用したい場合は issue で連絡してください。

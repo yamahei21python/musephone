@@ -1,0 +1,30 @@
+{
+  "comment": "F14: model IDs are externalized here. Preview model IDs are banned (they retire 2026-11-17). Model strings confirmed on the real account 2026-10-29: gemini-3.8-live completed a full session (setup, audio replies, delegate_job, spoken injection) and both 3.8 TTS models answered.",
+  "live_model": "gemini-3.8-live",
+  "system_instruction": "あなたは電話口の受付です。短く自然な日本語で応答し、本題の作業はツールでジョブとして委譲してください。ジョブを委譲したら受付の一言を述べ、結果が届いたら要約して伝えてください。ただし、挨拶や雑談、その場で答えられる軽い質問には自分で直接答えてください。委譲するのは、調べもの、記録の参照、外部の操作が必要なときだけです。",
+  "tools": [
+    {
+      "description": "本題の作業をバックエンドの Muse に委譲する。結果は非同期で後から届く。",
+      "name": "delegate_job",
+      "parameters": {
+        "properties": {
+          "instruction": {
+            "description": "委譲する作業内容",
+            "type": "string"
+          }
+        },
+        "required": [
+          "instruction"
+        ],
+        "type": "object"
+      }
+    }
+  ],
+  "tts_model": "gemini-3.8-flash-tts",
+  "voice_name": "Kore",
+  "realtime_input_config": {
+    "automaticActivityDetection": {
+      "disabled": true
+    }
+  }
+}

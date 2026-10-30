@@ -1,0 +1,55 @@
+{
+ "voice": "Kore",
+ "clips": [
+  {
+   "file": "work-1.wav",
+   "category": "work",
+   "text": "はい、確認しますね"
+  },
+  {
+   "file": "correct-1.wav",
+   "category": "correct",
+   "text": "はい、その通りです"
+  },
+  {
+   "file": "hold-1.wav",
+   "category": "hold",
+   "text": "はい、聞いています"
+  },
+  {
+   "file": "none-1.wav",
+   "category": "none",
+   "text": "うん"
+  },
+  {
+   "file": "receipt-1.wav",
+   "category": "receipt",
+   "text": "はい、承知しました"
+  },
+  {
+   "file": "receipt-2.wav",
+   "category": "receipt",
+   "text": "少々お待ちください"
+  },
+  {
+   "file": "filler-1.wav",
+   "category": "filler",
+   "text": "ええと、確認しています"
+  },
+  {
+   "file": "filler-2.wav",
+   "category": "filler",
+   "text": "ただいま調べています"
+  },
+  {
+   "file": "done-1.wav",
+   "category": "done",
+   "text": "お待たせしました"
+  },
+  {
+   "file": "error-1.wav",
+   "category": "error",
+   "text": "すみません、うまくいきませんでした"
+  }
+ ]
+}
