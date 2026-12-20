@@ -4,14 +4,11 @@
 設計判断:
 - トランスポートは TCP (長さプレフィックス+フレーム)。当初UDP想定だったが
   VM環境でUDP送信が禁止されており (2026-12-20実測 PermissionError)、
-  Tailscale経由でも確実に通るTCPを採用。24kbpsではTCPの再送遅延も
+  Tailscale経由でも確実に通るTCPを採用。16kbpsではTCPの再送遅延も
   限定的で、受信側で古いフレーム (300ms超) を捨てて遅延蓄積を防ぐ。
-  UDP実装 (UdpSender/UdpReceiver) も残すがVMでは未検証。
-- ジッタバッファ+PLCはUDP時のロス対策として実装・単体テスト済み。
-- フレーム: 20ms Opus mono 16kHz 24kbps (実測 ~3KB/s/方向)。
+- フレーム: 20ms Opus mono 16kHz 16kbps (両側とも OpusCodec(bitrate=16000)、
+  DESIGN.mdに16kbpsと明記)。
 - ヘッダ 12byte: magic(2) ver(1) type(1) seq(4) timestamp_ms(4)
-- パケットロス: ジッタバッファが欠番を検出し、Opus PLC
-  (decode に None を渡す) で補完。連続ロス上限超過で無音。
 - コーデックは差し替え可能: OpusCodec (libopus ctypes) / PcmMockCodec。
 """
 import ctypes
@@ -23,13 +20,13 @@ import time
 MAGIC = b"MP"
 VERSION = 1
 TYPE_AUDIO = 1
-TYPE_PING = 2
 TYPE_BYE = 3
 HEADER = struct.Struct("!2sBBII")
 SAMPLE_RATE = 16000
 FRAME_MS = 20
 FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1000  # 320
-BITRATE = 24000
+# 実運用は両側とも OpusCodec(bitrate=16000) 指定、DESIGN.mdも16kbps。
+BITRATE = 16000
 
 
 def pack_frame(seq, ts_ms, payload, ftype=TYPE_AUDIO):
@@ -119,112 +116,6 @@ def make_codec():
         return OpusCodec()
     except OSError:
         return PcmMockCodec()
-
-
-class JitterBuffer:
-    """seq順に並べ替え、欠番は None (PLC指示) として返す。"""
-
-    def __init__(self, depth=3, max_consecutive_loss=10):
-        self.depth = depth
-        self.max_loss = max_consecutive_loss
-        self.buf = {}
-        self.next_seq = None
-        self.loss_streak = 0
-        self.stats = {"received": 0, "lost": 0, "late": 0}
-
-    def push(self, seq, payload):
-        self.stats["received"] += 1
-        if self.next_seq is None:
-            self.next_seq = seq
-        if seq < self.next_seq:
-            self.stats["late"] += 1
-            return
-        self.buf[seq] = payload
-
-    def pop(self):
-        """再生すべきフレームを返す。None=PLC補完、'WAIT'=まだ溜める。"""
-        if self.next_seq is None or len(self.buf) < self.depth and self.next_seq not in self.buf:
-            if self.next_seq is not None and self.next_seq in self.buf:
-                pass
-            elif self.next_seq is None or (self.buf and max(self.buf) - self.next_seq < self.depth):
-                return "WAIT"
-        if self.next_seq in self.buf:
-            payload = self.buf.pop(self.next_seq)
-            self.next_seq += 1
-            self.loss_streak = 0
-            return payload
-        # 欠番: 後続が depth 以上先まで来ていればロス確定
-        if self.buf and max(self.buf) - self.next_seq >= self.depth:
-            self.next_seq += 1
-            self.stats["lost"] += 1
-            self.loss_streak += 1
-            if self.loss_streak > self.max_loss:
-                return b""  # 無音指示
-            return None
-        return "WAIT"
-
-
-class UdpSender:
-    def __init__(self, host, port):
-        self.addr = (host, port)
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.seq = 0
-        self.t0 = time.monotonic()
-
-    def send_audio(self, payload):
-        ts = int((time.monotonic() - self.t0) * 1000)
-        self.sock.sendto(pack_frame(self.seq, ts, payload), self.addr)
-        self.seq += 1
-
-    def close(self):
-        self.sock.sendto(pack_frame(self.seq, 0, b"", TYPE_BYE), self.addr)
-        self.sock.close()
-
-
-class UdpReceiver(threading.Thread):
-    """受信してジッタバッファ経由で PCM をコールバックへ渡す。"""
-
-    def __init__(self, port, codec, on_pcm, host="0.0.0.0"):
-        super().__init__(daemon=True)
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.bind((host, port))
-        self.sock.settimeout(0.05)
-        self.codec = codec
-        self.on_pcm = on_pcm
-        self.jb = JitterBuffer()
-        self.stop_flag = False
-        self.port = self.sock.getsockname()[1]
-
-    def run(self):
-        while not self.stop_flag:
-            try:
-                data, _ = self.sock.recvfrom(65535)
-                ftype, seq, ts, payload = unpack_frame(data)
-                if ftype == TYPE_BYE:
-                    break
-                if ftype == TYPE_AUDIO:
-                    self.jb.push(seq, payload)
-            except socket.timeout:
-                pass
-            except ValueError:
-                continue
-            while True:
-                item = self.jb.pop()
-                if item == "WAIT":
-                    break
-                if item == b"":
-                    self.on_pcm(b"\x00" * FRAME_SAMPLES * 2)
-                else:
-                    self.on_pcm(self.codec.decode(item))
-        # 残りを吐き出す
-        while self.jb.buf:
-            seq = self.jb.next_seq
-            item = self.jb.buf.pop(seq, None)
-            self.jb.next_seq += 1
-            self.on_pcm(self.codec.decode(item))
-
-    def stop(self):
-        self.stop_flag = True
 
 
 # ---- TCP transport (本番採用) ----

@@ -17,6 +17,8 @@ import math
 import struct
 from collections import deque
 
+from dsp import dither_frame, frame_rms, pcm_samples as _samples
+
 FRAME_SAMPLES = 320
 
 # --- パラメータ根拠 (test-call4-user.wav 実測) ---
@@ -68,36 +70,6 @@ AGC_RMS_MIN = 35            # ゲート閾値未満の静かな発話フレー�
 EXPANDER_RMS = 30           # これ未満は比例減衰し、無音・微小ノイズを持ち上げない
 SOFT_CLIP = 24000           # これを超えたらtanhで滑らかに圧縮
 HARD_LIMIT = 31000
-
-
-# デジタル無音 (全ゼロ) をLiveへ送り続けるとサーバ側から切断される
-# ことを実測 (2026-12-20: 無音20秒プローブは約2秒で切断、微小ノイズ
-# ±30は20秒生存。faithfulプローブの冒頭無音切断3.3秒とも一致)。
-# ゲート前・EchoMute中の「無音」は微小ディザノイズ (RMS約17、
-# VAD・発話判定閾値60未満) に置き換える。
-_DITHER_STATE = [0x2545F491]
-
-
-def dither_frame(n_samples=FRAME_SAMPLES):
-    """微小ディザノイズのPCMフレーム (決定的LCG、振幅±30)。"""
-    x = _DITHER_STATE[0]
-    out = []
-    for _ in range(n_samples):
-        x = (1103515245 * x + 12345) & 0x7FFFFFFF
-        out.append((x >> 16) % 61 - 30)
-    _DITHER_STATE[0] = x
-    return struct.pack(f"<{n_samples}h", *out)
-
-
-def _samples(pcm):
-    n = len(pcm) // 2
-    return struct.unpack(f"<{n}h", pcm[:n * 2]) if n else ()
-
-
-def frame_rms(samples):
-    if not samples:
-        return 0.0
-    return math.sqrt(sum(s * s for s in samples) / len(samples))
 
 
 # DFTビン (50Hz刻み、100〜2000Hz) の三角関数表。トーン判定用。
