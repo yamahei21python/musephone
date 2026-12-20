@@ -96,10 +96,18 @@ class TestFailClosed(unittest.TestCase):
                            "approved": True})
                 run.assert_not_called()
 
-    def test_allow_no_auth_explicit_only(self):
+    def test_allow_no_auth_arg_removed(self):
+        # 旧SSH認証済み経路の例外は削除。allow_no_auth 引数は存在しない
         with tempfile.TemporaryDirectory() as tmp:
-            b = make_bridge(tmp, token=None, allow_no_auth=True)
-            self.assertTrue(b.authed)
+            with self.assertRaises(TypeError):
+                make_bridge(tmp, token=None, allow_no_auth=True)
+
+    def test_main_requires_serve(self):
+        r = subprocess.run(
+            [sys.executable, os.path.join(HERE, "..", "pi_bridge.py")],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--serve", r.stderr)
 
 
 class TestHangupGuarantee(unittest.TestCase):

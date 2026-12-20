@@ -2,16 +2,11 @@
 """Pi側音声ブリッジ: SCO source/sink <-> VM (Opus/TCP) + ADB発信制御。
 
 接続方式:
-- --serve (本番): systemd user service常駐。Tailscale IPで待ち受け、
+- --serve (本番・必須): systemd user service常駐。Tailscale IPで待ち受け、
   セッションを逐次処理する。SSHセッションとは独立 (2026-12-20再テスト
   失敗の死因がSSH切断SIGHUPだったため)。tokenは
   ~/.config/musephone/token (0600) と ctrl auth で照合するまで
-  他の ctrl/audio を処理しない。
-- --listen: 1接続のみ待ち受け (旧方式、デバッグ用。本番は --serve)。
-- 既定 (旧方式・非推奨): VMの test_call.py --transport ssh が ssh -R で
-  逆転送した 127.0.0.1:19001 に接続。SSH認証済み経路のため
-  --allow-no-auth を明示した場合のみ無認証を許す。--serve/--listen では
-  token必須 (fail-closed、2026-12-20監査)。
+  他の ctrl/audio を処理しない (token必須・fail-closed、2026-12-20監査)。
 フレームは relay.pack_frame 形式。TYPE_AUDIO=1 (Opus 20ms),
 TYPE_CTRL=10 (JSON)。発信は VM からの ctrl dial を受けたとき1回だけ。
 発信後SCOノードが現れない場合は切断して sco_timeout をVMへ報告する
@@ -72,8 +67,8 @@ def log(*a):
 class Link:
     """Pi⇔VM リンク。送受信は wire.FrameChannel に委譲する。"""
 
-    def __init__(self, host="127.0.0.1", port=19001, sock=None):
-        self.sock = sock or socket.create_connection((host, port), timeout=15)
+    def __init__(self, sock):
+        self.sock = sock
         self.sock.settimeout(None)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.channel = FrameChannel(self.sock)
@@ -797,14 +792,13 @@ def wpctl_set_profile(card_id, profile):
 
 
 class Bridge:
-    def __init__(self, link=None, prebuffer_frames=25, token=None,
-                 allow_no_auth=False, raw_dir=None, capture_btmon=False):
-        self.link = link or Link()
+    def __init__(self, link, prebuffer_frames=25, token=None,
+                 raw_dir=None, capture_btmon=False):
+        self.link = link
         self.prebuffer_frames = prebuffer_frames
         self.token = token or os.environ.get("MUSEPHONE_TOKEN") or None
         # fail-closed: token欠落/空でも無認証にはしない (2026-12-20監査)。
-        # 例外はSSH認証済み旧経路で --allow-no-auth を明示した場合のみ。
-        self.authed = bool(allow_no_auth)
+        self.authed = False
         self.watchdog = ScoWatchdog()
         self.nodes = BluezNodes(None, None, [], None)
         self.state = None
@@ -1399,51 +1393,36 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--serve", action="store_true",
                     help="常駐: Tailscale IPで待ち受けセッションを逐次処理 "
-                         "(systemd user service用)")
-    ap.add_argument("--listen", action="store_true",
-                    help="Tailscale IPで待ち受け1接続のみ (デバッグ用)")
+                         "(必須・systemd user service用)")
     ap.add_argument("--bind", default=None,
                     help="待ち受けアドレス (既定: tailscale ip -4)")
     ap.add_argument("--port", type=int, default=19001)
     ap.add_argument("--prebuffer-ms", type=int, default=500)
-    ap.add_argument("--allow-no-auth", action="store_true",
-                    help="旧SSH逆転送経路専用 (SSH認証済み前提)。"
-                         "--serve/--listen では使用不可")
     a = ap.parse_args()
+    if not a.serve:
+        ap.error("--serve が必要")
     # SSH切断等のSIGHUPで死なない (2026-12-20再テスト失敗の死因対策)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     prebuffer = max(0, a.prebuffer_ms // 20)
-    if a.allow_no_auth and (a.serve or a.listen):
-        ap.error("--allow-no-auth は --serve/--listen では使えない "
-                 "(token必須・fail-closed)")
-    if a.serve or a.listen:
-        bind = a.bind
-        if not bind:
-            bind = subprocess.run(["tailscale", "ip", "-4"],
-                                  capture_output=True, text=True,
-                                  timeout=15).stdout.strip().splitlines()[0]
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind((bind, a.port))  # Tailscale網内のみ。0.0.0.0には出さない
-        srv.listen(1)
-        log(f"listening on {bind}:{a.port} "
-            f"({'serve' if a.serve else 'listen'}, no SSH)")
-        while True:
-            if not a.serve:
-                srv.settimeout(180)
-            conn, peer = srv.accept()
-            log("direct connection from", peer)
-            try:
-                Bridge(link=Link(sock=conn), prebuffer_frames=prebuffer,
-                       token=load_token(), capture_btmon=True).run()
-            except Exception as e:
-                log("session error:", repr(e))
-            if not a.serve:
-                break
-        srv.close()
-    else:
-        Bridge(prebuffer_frames=prebuffer, token=load_token(),
-               allow_no_auth=a.allow_no_auth, capture_btmon=True).run()
+    bind = a.bind
+    if not bind:
+        bind = subprocess.run(["tailscale", "ip", "-4"],
+                              capture_output=True, text=True,
+                              timeout=15).stdout.strip().splitlines()[0]
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((bind, a.port))  # Tailscale網内のみ。0.0.0.0には出さない
+    srv.listen(1)
+    log(f"listening on {bind}:{a.port} (serve, no SSH)")
+    while True:
+        conn, peer = srv.accept()
+        log("direct connection from", peer)
+        try:
+            Bridge(link=Link(sock=conn), prebuffer_frames=prebuffer,
+                   token=load_token(), capture_btmon=True).run()
+        except Exception as e:
+            log("session error:", repr(e))
+    srv.close()
 
 
 if __name__ == "__main__":

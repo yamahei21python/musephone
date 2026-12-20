@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """テスト発信オーケストレータ (VM側)。
 
-Pi の pi_bridge.py と単一TCP接続し (既定: Tailscale直結・SSH層なし、
---transport ssh で従来の ssh -R 逆転送)、
+Pi の pi_bridge.py と単一TCP接続し (Tailscale直結・SSH層なし)、
 Gemini Live セッションと音声を双方向中継する。
 発信は --dial --approved 両方指定時のみ1回 (call.pyと対称の承認ガード、
 2026-12-20監査)。無指定は接続確認のみで発信しない。
---transport ssh は旧方式・非推奨 (本番は direct)。
 """
 import argparse
 import json
@@ -192,7 +190,7 @@ def write_wav(path, pcm16k):
 
 
 class Orchestrator:
-    def __init__(self, dial, transport="direct", prebuffer_ms=500,
+    def __init__(self, dial, prebuffer_ms=500,
                  approved=False, number=NUMBER, prompt=PROMPT,
                  save_prefix="test-call", title="テスト発信記録",
                  job=None):
@@ -211,7 +209,6 @@ class Orchestrator:
         self.silence = SilenceMonitor()
         self.sco_silence = ScoSilenceMonitor()
         self.failure_reason = None
-        self.transport = transport
         self.prebuffer_ms = prebuffer_ms
         self.t0 = time.monotonic()
         self.events = []       # (t, kind, detail)
@@ -254,7 +251,7 @@ class Orchestrator:
         self.elog = EventLog(
             os.path.join(HERE, f"{save_prefix}-events.jsonl"), side="vm")
         self.elog.emit("session_start", {
-            "dial": dial, "transport": transport,
+            "dial": dial,
             "prebuffer_ms": prebuffer_ms,
             "number_last4": number[-4:] if number else None})
         # --- 時間計測・統計 (2026-12-20 計測強化) ---
@@ -818,80 +815,47 @@ class Orchestrator:
             self.write_summary()
 
     def _run(self):
-        if self.transport == "direct":
-            # bridgeはPi上のsystemd user service常駐 (SSHセッション独立)。
-            # tokenだけSSHで取得し (ログに出さない)、音声は直結TCP。
-            # 旧方式 (SSH前景でbridge起動) はSSH切断SIGHUPでbridgeが
-            # 死ぬ事故があったため廃止 (2026-12-20)。
-            ssh = None
-            r = subprocess.run(
-                ["ssh", "-o", "ConnectTimeout=20",
-                 "-i", os.path.expanduser("~/.ssh/id_ed25519"),
-                 # sshはpasswd側ホームのknown_hostsを見るため明示
-                 # (実行ユーザとHOMEがずれるとホストキー照合に失敗する)
-                 "-o", "UserKnownHostsFile="
-                 + os.path.expanduser("~/.ssh/known_hosts"),
-                 f"{os.environ.get('MUSEPHONE_PI_USER', 'pi-user')}@{PI_HOST}",
-                 "cat ~/.config/musephone/token"],
-                capture_output=True, text=True, timeout=60)
-            token = r.stdout.strip()
-            self.timing.mark("cred_fetched", self.now())
-            if r.returncode != 0 or not token:
-                self.log("token_fetch_failed", r.returncode)
-                return 1
-            self.log("waiting_bridge_direct")
-            last_err = None
-            for _ in range(15):
-                try:
-                    self.conn = connect_direct(PI_HOST, 19001, timeout=15)
-                    break
-                except Exception as e:
-                    last_err = e
-                    time.sleep(2)
-            else:
-                self.log("direct_connect_failed", last_err)
-                return 1
-            self.timing.mark("bridge_connected", self.now())
-            self.log("bridge_connected_direct")
+        # bridgeはPi上のsystemd user service常駐 (SSHセッション独立)。
+        # tokenだけSSHで取得し (ログに出さない)、音声は直結TCP。
+        r = subprocess.run(
+            ["ssh", "-o", "ConnectTimeout=20",
+             "-i", os.path.expanduser("~/.ssh/id_ed25519"),
+             # sshはpasswd側ホームのknown_hostsを見るため明示
+             # (実行ユーザとHOMEがずれるとホストキー照合に失敗する)
+             "-o", "UserKnownHostsFile="
+             + os.path.expanduser("~/.ssh/known_hosts"),
+             f"{os.environ.get('MUSEPHONE_PI_USER', 'pi-user')}@{PI_HOST}",
+             "cat ~/.config/musephone/token"],
+            capture_output=True, text=True, timeout=60)
+        token = r.stdout.strip()
+        self.timing.mark("cred_fetched", self.now())
+        if r.returncode != 0 or not token:
+            self.log("token_fetch_failed", r.returncode)
+            return 1
+        self.log("waiting_bridge_direct")
+        last_err = None
+        for _ in range(15):
+            try:
+                self.conn = connect_direct(PI_HOST, 19001, timeout=15)
+                break
+            except Exception as e:
+                last_err = e
+                time.sleep(2)
         else:
-            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            srv.bind(("127.0.0.1", 19001))
-            srv.listen(1)
-            srv.settimeout(120)
-            ssh = subprocess.Popen(
-                ["ssh", "-o", "ConnectTimeout=20",
-                 "-i", os.path.expanduser("~/.ssh/id_ed25519"),
-                 # sshはpasswd側ホームのknown_hostsを見るため明示
-                 # (実行ユーザとHOMEがずれるとホストキー照合に失敗する)
-                 "-o", "UserKnownHostsFile="
-                 + os.path.expanduser("~/.ssh/known_hosts"),
-                 "-R", "19001:127.0.0.1:19001",
-                 f"{os.environ.get('MUSEPHONE_PI_USER', 'pi-user')}@{PI_HOST}",
-                 # 旧方式・非推奨: SSH認証済み経路のため無認証を明示許可
-                 "cd ~/musephone-call && python3 pi_bridge.py "
-                 f"--allow-no-auth --prebuffer-ms {self.prebuffer_ms}"],
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            threading.Thread(target=self._ssh_log, args=(ssh,),
-                             daemon=True).start()
-            self.log("waiting_bridge_ssh")
-            self.conn, _ = srv.accept()
-            self.conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            self.timing.mark("bridge_connected", self.now())
-            self.log("bridge_connected_ssh")
-            token = None
+            self.log("direct_connect_failed", last_err)
+            return 1
+        self.timing.mark("bridge_connected", self.now())
+        self.log("bridge_connected_direct")
         self.channel.sock = self.conn
         threading.Thread(target=self.pi_recv_loop, daemon=True).start()
-        if token:
-            self.send_ctrl({"cmd": "auth", "token": token})
-            for _ in range(60):
-                if self.auth_ok is not None:
-                    break
-                time.sleep(0.5)
-            self.log("auth_result", self.auth_ok)
-            if not self.auth_ok:
-                if ssh: ssh.terminate()
-                return 1
+        self.send_ctrl({"cmd": "auth", "token": token})
+        for _ in range(60):
+            if self.auth_ok is not None:
+                break
+            time.sleep(0.5)
+        self.log("auth_result", self.auth_ok)
+        if not self.auth_ok:
+            return 1
         if not self.bridge_ready.wait(timeout=30):
             self.log("bridge_ready_timeout")
             return 1
@@ -918,7 +882,6 @@ class Orchestrator:
             self.log("dry_run_ok_no_dial")
             self.send_ctrl({"cmd": "stop"})
             time.sleep(2)
-            if ssh: ssh.terminate()
             return 0
         # Live接続してから発信 (setup遅延を待たせない)。
         # self.live への代入はsetup完了後。接続中に音声スレッドが
@@ -940,7 +903,6 @@ class Orchestrator:
                 self.send_ctrl({"cmd": "stop"})
             except Exception:
                 pass
-            if ssh: ssh.terminate()
             return 1
         self.live = live
         self.timing.mark("live_setup_end", self.now())
@@ -999,7 +961,6 @@ class Orchestrator:
         if self.live:
             self.live.close()
         time.sleep(2)
-        if ssh: ssh.terminate()
         if not self.failure_reason and not self.conversation_established():
             self.failure_reason = "no_conversation"
             self.log("no_conversation_failure",
@@ -1012,10 +973,6 @@ class Orchestrator:
                      self.stage_tracker.summary())
         self.save()
         return 1 if self.failure_reason else 0
-
-    def _ssh_log(self, ssh):
-        for line in ssh.stdout:
-            print("PI:", line.rstrip(), flush=True)
 
     def conversation_established(self):
         """会話成立条件: ゲート解放 + 相手発話の文字起こしがあること。
@@ -1185,15 +1142,10 @@ if __name__ == "__main__":
     ap.add_argument("--approved", action="store_true",
                     help="本人が発信を承認済みであることの明示 "
                          "(--dial時に必須)")
-    ap.add_argument("--transport", choices=["direct", "ssh"],
-                    default="direct",
-                    help="direct=Tailscale直結(SSH層なし・本番) / "
-                         "ssh=従来逆転送 (旧方式・非推奨)")
     ap.add_argument("--prebuffer-ms", type=int, default=500)
     args = ap.parse_args()
     if args.dial and not args.approved:
         ap.error("--dial には --approved が必須 "
                  "(本人の発信前承認なしに発信しない)")
     sys.exit(Orchestrator(dial=args.dial, approved=args.approved,
-                          transport=args.transport,
                           prebuffer_ms=args.prebuffer_ms).run())
