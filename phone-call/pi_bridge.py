@@ -61,6 +61,9 @@ from android import (  # noqa: F401 (再エクスポート)
 NUMBER_RE = re.compile(r"^0\d{9,10}$")  # 日本国内形式のみ
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOKEN_FILE = os.path.expanduser("~/.config/musephone/token")
+# 録音プロセス予期しないEOF時の自己修復 (BT SCO瞬断など)
+REC_RESTART_MAX = 3
+REC_RESTART_BACKOFF_S = 0.3
 _LOG_PATH = os.path.join(HERE, "pi-bridge.log")
 try:  # ログローテーション相当: 1MB超えたら1世代だけ退避
     if os.path.getsize(_LOG_PATH) > 1_000_000:
@@ -140,8 +143,11 @@ def run_precheck(bridge):
 
 
 class Bridge:
+    _rec_restart_lock = threading.Lock()
+
     def __init__(self, link, prebuffer_frames=25, token=None,
                  raw_dir=None, capture_btmon=False):
+        self._rec_restart_lock = threading.Lock()
         self.link = link
         self.prebuffer_frames = prebuffer_frames
         self.token = token or os.environ.get("MUSEPHONE_TOKEN") or None
@@ -351,6 +357,9 @@ class Bridge:
             chunk = proc.stdout.read(need - len(buf))
             if not chunk:
                 log("recorder EOF")
+                if self.stop or self.rec_proc is not proc:
+                    return
+                self._on_recorder_eof(proc)
                 return
             buf += chunk
             if len(buf) >= need:
@@ -367,6 +376,46 @@ class Bridge:
                         self._err("send_user_audio_error", e)
                         return
                     batch = []
+
+    def _on_recorder_eof(self, proc):
+        """録音プロセスの予期しないEOFを通知し再起動を試みる。
+
+        BT SCO瞬断でpw-recordが死んだ場合の復旧。終了中/置換済み/
+        source消滅時は何もしない (_sync_audioの停止経路と競合しない)。
+        """
+        with self._rec_restart_lock:
+            # 同時EOFによる二重再起動防止 (ロック内で再確認)
+            if self.stop or self.rec_proc is not proc:
+                return
+            source = self.rec_source
+            if source is None:
+                return
+            try:
+                self.elog.emit("recorder_eof", {"source": source})
+            except Exception as e:
+                log("emit recorder_eof error", e)
+                self._err("emit_recorder_eof_error", e)
+            try:
+                self.link.send_ctrl({"event": "recorder_eof",
+                                     "source": source})
+            except Exception as e:
+                log("send recorder_eof error", e)
+                self._err("send_recorder_eof_error", e)
+            self.rec_proc = None
+            for attempt in range(REC_RESTART_MAX):
+                if self.stop or self.rec_source != source:
+                    return
+                try:
+                    self.start_recorder(source)
+                except Exception as e:
+                    log("recorder restart failed", attempt + 1, e)
+                    self._err("recorder_restart_error", e)
+                    if attempt + 1 < REC_RESTART_MAX:
+                        time.sleep(REC_RESTART_BACKOFF_S)
+                    continue
+                self.elog.emit("recorder_restarted", {"source": source})
+                log("recorder restarted", source)
+                return
 
     def start_player(self, sink):
         cmd = ["pw-play", "--raw", "--rate", "16000", "--channels", "1",
