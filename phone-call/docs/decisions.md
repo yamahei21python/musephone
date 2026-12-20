@@ -198,15 +198,12 @@
 - sanitize: キー名に token/auth/key/secret/password/credential を含む辞書項目を除去。文字列は UUID形式 (resumption handle等) を `***末尾4`、電話番号 `\b0\d{9,10}\b` を `***末尾4` にマスク。数値・bool・Noneは保持。
 - テスト: ネットワーク・実機・実発信なしのモックテスト群。録音フィクスチャ未同梱の一部はskip。
 
-## 11. 旧経路 (未使用・削除予定、コードに残存)
+## 11. 旧経路 (削除済み)
 
-- `test_call.py --transport ssh`: 旧方式・非推奨 (本番 direct)。SSH前景で bridge を起動するため SSH切断 SIGHUP で bridge が死ぬ事故があり廃止 (2026-12-20)。コードに残存。`--allow-no-auth` はこの経路専用。
-- `pi_bridge.py --listen`: 1接続のみ待ち受けの旧デバッグ用。本番は `--serve`。コードに残存。
-- `pi_bridge.py` 既定モード (--serve/--listenなし): 127.0.0.1:19001 へ接続する旧逆転送経路。コードに残存。
-- UDP: `UdpSender` / `UdpReceiver` / `JitterBuffer` は relay.py に残存。VM環境でUDP禁止のため本番未使用・VMでは未検証。ジッタバッファ+Opus PLCはUDP採用時の保険として単体テスト済み。
-- relay.py の既定 `BITRATE = 24000` と docstring の「24kbps」は旧記述。本番生成箇所 (test_call/pi_bridge) は OpusCodec(bitrate=16000) を明示。
-- `relay.py` の TCP は本番採用 (MAX_FRAME_AGE_MS=300)。
-- link_direct.py: VMはtailnet非参加、runtimeプロキシの HTTP CONNECT (port 3130 = Tailscale) のみ。UDP/ICMP不通を実測。SSH逆転送は CONNECT→SSH→逆転送TCPの二重包装、直結は1枚少ない。プロキシ認証情報は環境変数から読みログ・保存しない。
+- 旧経路は削除済み (2026-12-20 時点の残置を削除): `test_call.py --transport ssh`、`pi_bridge.py --listen` / 既定逆転送、`--allow-no-auth`、`UdpSender` / `UdpReceiver` / `JitterBuffer`。
+- 現行は Tailscale直結TCP + token認証 + `pi_bridge.py --serve` 常駐のみ。`--serve` で token 必須 (fail-closed)。
+- `relay.py` の TCP は本番採用 (MAX_FRAME_AGE_MS=300)、`BITRATE=16000` 化済み。`codec.py` 切り出し時の既定 `BITRATE=24000` は残置だが、稼働箇所 (`test_call.py` / `pi_bridge.py`) は `OpusCodec(bitrate=16000)` を明示。
+- link_direct.py: VMはtailnet非参加、runtimeプロキシの HTTP CONNECT (port 3130 = Tailscale) のみ。UDP/ICMP不通を実測。SSH逆転送は CONNECT→SSH→逆転送TCPの二重包装、直結は1枚少ない。プロキシ認証情報は環境変数から読みログ・保存しない。token取得のみSSH (`cat ~/.config/musephone/token`)。
 
 ## 12. 未検証・残課題・記述ズレ
 
@@ -214,13 +211,13 @@
 - 目標音量6は事前検証 (0.09倍スケール) ベース。実回線で反響が残れば5、ゲート不発なら7へ段階調整する前提。
 - 実回線での Live 再接続の完全検証はテスト発信・モック中心 (実通話切断後の再接続テストが残課題)。
 - 音声が取れない場合の次候補 ofono は未採用。
-- コード内記述のズレ (コード値が正):
-  - DESIGN.md「AGC上限を4->10倍へ上げた」および pi_bridge.py 音量コメント「AGC最大10倍」は旧値。現行 audio_input.GAIN_MAX=32.0 (GAIN_PRIME_MAX=24.0)。
-  - DESIGN.md「SCO watchdog: 発信後5秒ノード無しでプロファイル切替試行、12秒で自動切断」は旧仕様。現行 ScoWatchdog は切替を廃止し12秒 timeout のみ (precheck時のみ profile switch)。
-  - relay.py docstring/既定 BITRATE=24000 は旧記述。稼働コードは 16000 明示。
-  - audio_input.py 冒頭 docstring「ゲート解放前は無音を返す」は旧記述。現行は微小ディザ返却。
-  - mock_call.py docstring の「相手が店舗名を名乗るまで待機」は旧プロンプト。現行は「名乗りが聞き取れなくても第一声が終わったら挨拶と用件へ進む」。
-  - DESIGN.md の Phase 1.5 節 (2026-12-20時点) は「Live系モデル無し・実接続未検証」とあるが、同ファイル後段に実接続検証済みと訂正あり。gemini_live.py も訂正記載。
+- コード内記述のズレ (コード値が正)。以下は docs/docstring 修正で解消済み (履歴として残す):
+  - [解消済み] DESIGN.md「AGC上限を4->10倍へ上げた」および pi_bridge.py 音量コメント「AGC最大10倍」は旧値。現行 audio_input.GAIN_MAX=32.0 (GAIN_PRIME_MAX=24.0)。→ DESIGN.md は 4->10->32倍へ修正済。
+  - [解消済み] DESIGN.md「SCO watchdog: 発信後5秒ノード無しでプロファイル切替試行、12秒で自動切断」は旧仕様。現行 ScoWatchdog は切替を廃止し12秒 timeout のみ (precheck時のみ profile switch)。→ DESIGN.md 修正済。
+  - [解消済み] relay.py docstring/既定 BITRATE=24000 は旧記述。稼働コードは 16000 明示。→ relay.py は BITRATE=16000 化済 (codec.py の既定24000は残置、§11参照)。
+  - [解消済み] audio_input.py 冒頭 docstring「ゲート解放前は無音を返す」は旧記述。現行は微小ディザ返却。→ audio_input.py docstring 修正済。
+  - [解消済み] mock_call.py docstring の「相手が店舗名を名乗るまで待機」は旧プロンプト。現行は「名乗りが聞き取れなくても第一声が終わったら挨拶と用件へ進む」。→ mock_call.py docstring 修正済。
+  - [解消済み] DESIGN.md の Phase 1.5 節 (2026-12-20時点) は「Live系モデル無し・実接続未検証」とあるが、同ファイル後段に実接続検証済みと訂正あり。gemini_live.py も訂正記載。→ DESIGN.md に「後の節で実接続検証済みと訂正」注記追加済。
 
 ## 13. 出典表
 
@@ -236,5 +233,5 @@
 | 8 安全ガード | gemini_live.py:51-64, 117-156; test_call.py:196-201, 956-960, 1186-1205; pi_bridge.py:989-1009; jobs.py:1-6, 12-20, 82-96; store_call.py:1-30, 93-108; call.py:1-16, 23, 69-79; DESIGN.md:35-47 |
 | 9 ジョブ・保存物 | jobs.py:12-102; store_call.py:1-190; test_call.py:194-286, 816-1020, 1043-1183; event_log.py:1-74; pi_bridge.py:830-872, 1358-1398; README.md:55-67 |
 | 10 計測・観測 | metrics.py:1-452; observability.py:1-234; pi_bridge.py:645-798, 845-872, 1205-1217, 1264-1284, 1347-1356; test_call.py:339-436, 462-513, 1043-1102, 1110-1145; event_log.py:1-81; DESIGN.md:87-98 |
-| 11 旧経路 | test_call.py:4-9, 831-888, 1194-1197; pi_bridge.py:4-14, 1412-1460; relay.py:1-16, 32, 124-228, 230-309; link_direct.py:1-49; DESIGN.md:116-118 |
-| 12 未検証・残課題 | DESIGN.md:58-85, 119-121; pi_bridge.py:202-208; relay.py:11, 32; audio_input.py:9-11, 73-77; mock_call.py:5-8; gemini_live.py:8-10 |
+| 11 旧経路 | relay.py:1-33, 50-131; link_direct.py:1-49; DESIGN.md:116-118 (旧経路コードは削除済み) |
+| 12 未検証・残課題 | DESIGN.md:58-85, 119-121; pi_bridge.py:202-208; relay.py:11, 32; audio_input.py:9-12, 73-77; mock_call.py:2-10; gemini_live.py:8-10 |

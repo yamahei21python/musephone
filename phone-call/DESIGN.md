@@ -78,7 +78,8 @@ Piの回線はpovoテザリングで128kbps制限の可能性がある。
 - Gemini Live: システムプロンプト(AI名乗り・用件限定・予約権限なし・
   5分上限)、setup/音声メッセージ構築、応答パース、24k->16k変換、
   AUTO-STOP管理を実装。ただし2026-12-20時点でこのキーで使える
-  モデル一覧50件にLive系が無く、実接続は未検証(モックで配線検証)。
+  モデル一覧50件にLive系が無く、実接続は未検証(モックで配線検証。
+  後の節で実接続検証済みと訂正)。
   テキスト生成経路は同キーで200確認済み。
 - ジョブキュー: SQLite、queued->dialing->talking->done/failed。
   未承認ジョブはdialing不可(例外)、かけ直し1回まで、結果保存。
@@ -102,8 +103,10 @@ Piの回線はpovoテザリングで128kbps制限の可能性がある。
     store_call.py はjobs.py承認ガード+CLI --approvedの二重確認。
     未承認ジョブは発信段階に進めない。
   - Pi側: dial時に番号形式 (^0\d{9,10}$) と approved を再確認。
-  - SCO watchdog: 発信後5秒ノード無しでプロファイル切替試行、
-    12秒で自動切断+報告。発信前precheck (BT接続・card・call_state=0)。
+  - SCO watchdog: 発信後ノード無しのまま12秒で自動切断+報告
+    (ScoWatchdog timeout=12秒。通話中のプロファイル切替はeSCO競合を
+    踏むため廃止、切替はprecheck時のみ)。発信前precheck
+    (BT完全再接続・card・call_state=0)。
   - 切断保証: セッション終了・VM切断・異常時に通話が残っていれば
     bridgeが必ず切断する。
   - 無音上限: 応答後45秒無音で一度声かけ、75秒で終了・切断。
@@ -113,9 +116,9 @@ Piの回線はpovoテザリングで128kbps制限の可能性がある。
     強制付加される。
 - 店舗入口: store_call.py enqueue (未承認登録) → approve (本人承認)
   → dial --approved。結果はjobs.dbに文字起こし保存、録音wav/記録md残置。
-- 旧経路 (--transport ssh、pi_bridge --listen、relay.pyの24kbps既定等)
-  はデバッグ用に残置するが本番では使わない。SSH経路のみ
-  --allow-no-auth 明示で無認証可 (SSH認証済み前提)。
+- 旧経路 (--transport ssh、pi_bridge --listen/既定逆転送、--allow-no-auth)
+  および UDP/JitterBuffer は削除済み。現行は Tailscale直結TCP + token認証
+  + pi_bridge.py --serve 常駐のみ (relay.py BITRATE=16000)。
 - 状態: テスト発信で通話・音声往復成立 (初回ブチブチ、対策後再テストは
   bridge死亡で無音→常駐化で対策済み)。店舗実発信の前に、対策後構成での
   再テスト発信1回による実音質・エコー・終了検出の確認が残る。
@@ -130,10 +133,11 @@ Piの回線はpovoテザリングで128kbps制限の可能性がある。
   目標6の根拠: 下限1のjob=11では相手RMS最大151でゲート不発・
   会話不成立 (反響は消えた)、音量15のjob=9では発話RMS数千で
   会話成立・反響あり。1段約2〜2.5dB推定で15->6は約18〜22dB低下。
-  合わせてゲート閾値を450->180へ下げ、AGC上限を4->10倍へ上げた
-  (audio_input.py。呼出音誤解放対策に直近500msのトーン密度ガード
-  追加)。Pi側wpctl sink低下はAndroidへ同期せずAI音声を小さくする
-  だけだったため廃止。
+  合わせてゲート閾値を450->180->60へ下げ (現行 SPEECH_RMS_MIN=60)、
+  AGC上限を4->10->32倍へ引き上げた (audio_input.py: GAIN_MAX=32.0、
+  第一声の初期ゲイン上限 GAIN_PRIME_MAX=24.0。呼出音誤解放対策に
+  直近500msのトーン密度ガード追加)。Pi側wpctl sink低下はAndroidへ同期せず
+  AI音声を小さくするだけだったため廃止。
 - 応答前発話抑制: ゲート解放前のLive再接続では継続指示を送らない。
   応答前に始まったAIターンは途中でゲートが開いてもターン終了まで
   破棄し、会話記録・段階判定に入れない (job=10対策)。
