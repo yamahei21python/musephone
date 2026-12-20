@@ -1,0 +1,11 @@
+# 録音・ログ・記録は公開しない
+*.wav
+*.opus
+*.log
+*.jsonl
+*-transcript.md
+*-summary*.md
+*-summary*.json
+*.db
+*.bak-*
+__pycache__/

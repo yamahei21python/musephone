@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""観測面の拡充 (Pi側システム/Android/ネットワーク、純粋パーサ+集計)。
+
+2026-12-20 本人指示「もっと様々な方面のログを残せるように」。
+セッション中に5秒間隔でサンプリングし、構造化ログへemit、
+サマリには min/max/avg/last の集計だけを載せる (肥大防止)。
+秘密は扱わない (MACアドレスは末尾のみ、番号は扱わない)。
+"""
+import os
+import re
+import subprocess
+
+
+def parse_proc_stat_cpu(text):
+    """'/proc/stat' の cpu 行 -> (busy, total) jiffies。"""
+    for line in text.splitlines():
+        if line.startswith("cpu "):
+            vals = [int(x) for x in line.split()[1:]]
+            idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+            return sum(vals) - idle, sum(vals)
+    return None
+
+
+def cpu_percent(prev, cur):
+    if not prev or not cur:
+        return None
+    db, dt = cur[0] - prev[0], cur[1] - prev[1]
+    if dt <= 0:
+        return None
+    return round(100.0 * db / dt, 1)
+
+
+def parse_meminfo(text):
+    out = {}
+    for line in text.splitlines():
+        m = re.match(r"(MemTotal|MemAvailable|SwapTotal|SwapFree):\s+(\d+)", line)
+        if m:
+            out[m.group(1)] = int(m.group(2)) // 1024  # MB
+    return out
+
+
+def parse_net_dev(text):
+    """'/proc/net/dev' -> {iface: {rx_bytes, tx_bytes, rx_err, tx_err}}"""
+    out = {}
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        iface, rest = line.split(":", 1)
+        vals = rest.split()
+        if len(vals) < 16:
+            continue
+        out[iface.strip()] = {
+            "rx_bytes": int(vals[0]), "rx_err": int(vals[2]),
+            "tx_bytes": int(vals[8]), "tx_err": int(vals[10])}
+    return out
+
+
+def parse_tcp_retrans(text):
+    """'/proc/net/snmp' の Tcp: RetransSegs。"""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith("Tcp:") and "RetransSegs" in line and i + 1 < len(lines):
+            keys = line.split()[1:]
+            vals = lines[i + 1].split()[1:]
+            d = dict(zip(keys, vals))
+            if "RetransSegs" in d:
+                return int(d["RetransSegs"])
+    return None
+
+
+def parse_hcitool_lq(text):
+    m = re.search(r"Link quality:\s*(\d+)", text or "")
+    return int(m.group(1)) if m else None
+
+
+def parse_hcitool_rssi(text):
+    m = re.search(r"RSSI return value:\s*(-?\d+)", text or "")
+    return int(m.group(1)) if m else None
+
+
+def parse_audio_route(text):
+    """dumpsys telecom から音声ルーティング状態を抽出する。"""
+    if not text:
+        return None
+    m = re.search(r"CallAudioRouteStateMachine:\s*\n\s*Current state:\s*(\S+)",
+                  text)
+    if m:
+        return m.group(1)
+    m = re.search(r"Entering state (\w+Route)", text)
+    return m.group(1) if m else None
+
+
+def parse_bt_profile_state(text):
+    """dumpsys bluetooth_manager 等からHFP接続状態らしい行を抽出。"""
+    if not text:
+        return None
+    hits = []
+    for line in text.splitlines():
+        low = line.lower()
+        if ("headset" in low or "hfp" in low) and \
+                any(w in low for w in ("connected", "state", "audio")):
+            hits.append(line.strip()[:160])
+        if len(hits) >= 5:
+            break
+    return hits or None
+
+
+class SeriesStats:
+    """数値系列の min/max/avg/last 集計 (全点は保持しない)。"""
+
+    def __init__(self):
+        self.data = {}
+
+    def add(self, name, value):
+        if value is None:
+            return
+        d = self.data.setdefault(name, {"n": 0, "sum": 0.0, "min": None,
+                                        "max": None, "last": None})
+        d["n"] += 1
+        d["sum"] += float(value)
+        d["min"] = value if d["min"] is None else min(d["min"], value)
+        d["max"] = value if d["max"] is None else max(d["max"], value)
+        d["last"] = value
+
+    def summary(self):
+        return {k: {"n": d["n"], "min": d["min"], "max": d["max"],
+                    "avg": round(d["sum"] / d["n"], 2) if d["n"] else None,
+                    "last": d["last"]}
+                for k, d in self.data.items()}
+
+
+def _read(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def _run(cmd, timeout=5):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=timeout).stdout
+    except Exception:
+        return ""
+
+
+class SystemSampler:
+    """Pi側システム状態の定期サンプリング (5秒間隔想定)。"""
+
+    def __init__(self, get_mac=None):
+        self.get_mac = get_mac
+        self.stats = SeriesStats()
+        self._prev_cpu = None
+        self._prev_net = None
+        self._prev_retrans = None
+        self.samples = 0
+        self.service_states = {}
+        self.android_snapshots = []
+
+    def sample(self):
+        self.samples += 1
+        cur_cpu = parse_proc_stat_cpu(_read("/proc/stat"))
+        cpu = cpu_percent(self._prev_cpu, cur_cpu)
+        self._prev_cpu = cur_cpu
+        mem = parse_meminfo(_read("/proc/meminfo"))
+        temp = None
+        raw = _read("/sys/class/thermal/thermal_zone0/temp").strip()
+        if raw.isdigit():
+            temp = round(int(raw) / 1000.0, 1)
+        load1 = None
+        try:
+            load1 = os.getloadavg()[0]
+        except OSError:
+            pass
+        net = parse_net_dev(_read("/proc/net/dev"))
+        net_delta = {}
+        if self._prev_net:
+            for iface in ("usb0", "wlan0", "eth0"):
+                if iface in net and iface in self._prev_net:
+                    net_delta[iface] = {
+                        k: net[iface][k] - self._prev_net[iface][k]
+                        for k in ("rx_bytes", "tx_bytes",
+                                  "rx_err", "tx_err")}
+        self._prev_net = net
+        retrans = parse_tcp_retrans(_read("/proc/net/snmp"))
+        retrans_delta = None
+        if retrans is not None and self._prev_retrans is not None:
+            retrans_delta = retrans - self._prev_retrans
+        if retrans is not None:
+            self._prev_retrans = retrans
+        bt_lq = bt_rssi = None
+        mac = self.get_mac() if self.get_mac else None
+        if mac:
+            bt_lq = parse_hcitool_lq(_run(["hcitool", "lq", mac]))
+            bt_rssi = parse_hcitool_rssi(_run(["hcitool", "rssi", mac]))
+        snap = {"cpu_pct": cpu, "mem_avail_mb": mem.get("MemAvailable"),
+                "mem_total_mb": mem.get("MemTotal"), "temp_c": temp,
+                "load1": load1, "bt_link_quality": bt_lq,
+                "bt_rssi": bt_rssi, "net_delta": net_delta,
+                "tcp_retrans_delta": retrans_delta}
+        for name in ("cpu_pct", "mem_avail_mb", "temp_c", "load1",
+                     "bt_link_quality", "bt_rssi", "tcp_retrans_delta"):
+            self.stats.add(name, snap[name])
+        for iface, d in net_delta.items():
+            self.stats.add(f"net_{iface}_rx_bytes", d["rx_bytes"])
+            self.stats.add(f"net_{iface}_tx_bytes", d["tx_bytes"])
+        return snap
+
+    def service_snapshot(self, when):
+        """PipeWire/WirePlumber/bridge の稼働状態。"""
+        states = {}
+        for svc in ("pipewire", "wireplumber", "musephone-bridge"):
+            out = _run(["systemctl", "--user", "is-active", svc],
+                       timeout=5).strip()
+            states[svc] = out or "unknown"
+        self.service_states[when] = states
+        return states
+
+    def android_snapshot(self, when):
+        """Android側の音声ルーティング/BTプロファイル状態 (adb)。"""
+        telecom = _run(["adb", "shell", "dumpsys", "telecom"], timeout=10)
+        bt = _run(["adb", "shell", "dumpsys", "bluetooth_manager"],
+                  timeout=10)
+        snap = {"when": when, "audio_route": parse_audio_route(telecom),
+                "bt_profile": parse_bt_profile_state(bt)}
+        if len(self.android_snapshots) < 20:
+            self.android_snapshots.append(snap)
+        return snap
+
+    def summary(self):
+        return {"samples": self.samples, "series": self.stats.summary(),
+                "service_states": self.service_states,
+                "android_snapshots": self.android_snapshots}

@@ -1,0 +1,77 @@
+# phone-call — AI電話代行（店舗への確認電話）
+
+専用Android端末の回線から、AIが店舗へ在庫・価格などの確認電話をかける
+ための基盤。無料ソフトと既存機材だけで構築する。
+
+## 構成
+
+```
+店舗 ←音声通話→ Android端末
+                    ↑ Bluetooth HFP (SCO音声) / USB ADB (発信制御)
+                 Raspberry Pi (PipeWire/WirePlumber, pi_bridge.py常駐)
+                    ↑ Opus圧縮音声 + 制御 (TCP, token認証)
+                 サーバ側: Gemini Live（耳・口）+ ジョブ管理（頭脳）
+```
+
+- Androidは通常アプリに通話音声を渡さないため、PiをBluetooth HFP
+  ヘッドセット役にしてSCO音声を受け渡しする。
+- Pi⇔サーバ間はOpus mono 16kbps、100msバッチ送信、プリバッファ500ms。
+  低速回線（128kbps級）でも通話できるよう帯域を抑えている。
+- 発信制御はADBの `ACTION_CALL`。通話状態はdumpsysで監視する。
+- 詳細は [DESIGN.md](DESIGN.md)、HFP設定は [README-HFP.md](README-HFP.md)。
+
+## 主なモジュール
+
+| ファイル | 役割 |
+|---|---|
+| `store_call.py` | 店舗発信の入口（ジョブ登録→承認→発信→結果保存） |
+| `test_call.py` | 通話オーケストレータ（中継・Live接続・会話制御・計測） |
+| `pi_bridge.py` | Pi側ブリッジ常駐（SCO録音/再生、発信、音量制御、BT再接続） |
+| `gemini_live.py` | Gemini Live接続、台本プロンプト、想定語彙、再接続 |
+| `audio_input.py` | 呼出音カット、ゲート判定、AGC（内部増幅） |
+| `conversation_control.py` | 待機ナレーション破棄、挨拶フォールバック |
+| `relay.py` / `link_direct.py` | Opus中継と直結TCP |
+| `jobs.py` | 承認ガード付きジョブキュー（SQLite） |
+| `metrics.py` / `event_log.py` / `observability.py` | 計測サマリ、構造化ログ、観測 |
+| `call.py` | ADB発信制御CLI（dry-run既定） |
+
+## 安全ルール
+
+- 発信前に番号・用件・質問を依頼者が承認する。承認なしでは発信できない
+  （ジョブキューとCLIの二重ガード、Pi側でも番号と承認を再確認）。
+- 冒頭の挨拶は最小限（例:「すみません、」）ですぐ用件へ移る。
+  AIであることや依頼者の名前は冒頭で名乗らない。ただし相手から
+  AIか・誰かと聞かれたら、正直に「AIアシスタントです」とだけ答え、
+  依頼者の名前は聞かれても出さない。人間を装わない。
+- 用件は確認のみ。予約・取り置き・購入の権限は持たせない。
+- 回答は復唱して確認する。相手が言っていないことを補わない。
+- 相手が断ったら謝って即終了し、再発信・かけ直しをしない。
+- 通話上限5分（AUTO-STOP）。無音が続けば声かけ1回で終了する。
+- 端末操作の一連の動作はホーム画面から開始し、ホーム画面で終了する。
+- 録音・文字起こし・ログは依頼者の確認用のみ。公開しない。
+- 秘密（APIキー、token）はファイル・ログに書かない。環境変数か
+  権限600のファイルで渡す。ログでは秘密キーと電話番号をマスクする。
+
+## セットアップ概要
+
+1. Piに pipewire / wireplumber / libspa-0.2-bluetooth / adb を導入し、
+   `51-musephone-hfp.conf` と `50-bluez-no-seat.conf` を
+   `~/.config/wireplumber/wireplumber.conf.d/` へ配置する。
+2. Android端末とPiをBluetoothペアリングし、通話音声プロファイルを
+   有効にする。端末はUSBでPiへ接続し、ADB認可を済ませる。
+3. Pi側に `~/.config/musephone/token`（権限600）を作成し、
+   `musephone-bridge.service` をsystemd user serviceとして有効化する。
+4. サーバ側で環境変数を設定する:
+   - `GEMINI_API_KEY`: Gemini APIキー
+   - `MUSEPHONE_PI_HOST`: Piの到達可能アドレス
+   - `MUSEPHONE_PI_USER`: PiのSSHユーザー名
+
+## テスト
+
+ネットワーク・実機不要のモックテスト（実録音フィクスチャを使う
+一部テストは、録音を含めていないためskipされる）:
+
+```sh
+cd phone-call
+python3 -m unittest discover -s tests
+```
