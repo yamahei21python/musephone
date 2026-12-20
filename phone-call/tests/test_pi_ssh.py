@@ -11,7 +11,7 @@ class TestSshBase(unittest.TestCase):
     def _env(self, extra=None):
         env = {k: v for k, v in os.environ.items()
                if k not in ("MUSEPHONE_SSH_PROXY", "MUSEPHONE_PI_HOST",
-                            "MUSEPHONE_PI_USER")}
+                            "MUSEPHONE_PI_USER", "MUSEPHONE_SSH_KEY")}
         env.update(extra or {})
         return mock.patch.dict(os.environ, env, clear=True)
 
@@ -52,6 +52,17 @@ class TestSshBase(unittest.TestCase):
                                   use_proxy=False)
         self.assertEqual(cmd[-1], "bar@1.2.3.4")
         self.assertFalse(any("ProxyCommand" in c for c in cmd))
+
+    def test_key_env_and_session_connect_proxy(self):
+        with self._env({"MUSEPHONE_SSH_KEY": "~/.ssh/custom_key",
+                        "MUSEPHONE_SSH_PROXY": "nc 10.0.0.1 3130"}):
+            cmd = pi_ssh.ssh_base(timeout=20, strict=False,
+                                  batch=False, use_proxy=True)
+        self.assertIn(os.path.expanduser("~/.ssh/custom_key"), cmd)
+        self.assertEqual(cmd[1:3],
+                         ["-o", "ProxyCommand=nc 10.0.0.1 3130 %h %p"])
+        self.assertNotIn("StrictHostKeyChecking=no", cmd)
+        self.assertNotIn("BatchMode=yes", cmd)
 
 
 if __name__ == "__main__":
