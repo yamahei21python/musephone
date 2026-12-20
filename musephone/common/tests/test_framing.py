@@ -171,7 +171,7 @@ class FrameChannelSendTest(unittest.TestCase):
         sock = FakeSocket()
         ch = framing.FrameChannel(sock, t0=0.0)
         with mock.patch.object(framing.time, "monotonic",
-                               side_effect=[1.0, 2.0, 3.0]):
+                               side_effect=iter(range(1, 100))):
             ch.send_batch(framing.TYPE_CTRL, [b"a", b"bb", b"ccc"])
         self.assertEqual(len(sock.sent), 1)
         self.assertEqual(ch.sent_bytes, len(sock.sent[0]))

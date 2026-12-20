@@ -1,68 +1,16 @@
-#!/usr/bin/env python3
-"""時間計測・統計集計 (VM/Pi共通、2026-12-20 計測強化)。
-
-目的: セッション各段階の所要時間、フレーム到着ジッタ、RMS/ゲイン推移、
-ターンごとの応答遅延を自動集計し、人間可読表+JSONのサマリと
-セッション横断比較用インデックス (sessions-index.jsonl) を残す。
-
-肥大防止: 分布は上限付き保持 (超過分は間引き)、推移は1秒バケット集計、
-イベント種別はカウント集計。秘密・電話番号はここでは扱わない
-(呼び出し側で sanitize 済みの値だけ渡す)。
-"""
 import json
-import math
 import os
+import sys
 
 from dsp import FRAME_DURATION_S
 
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
 
-def _percentile(sorted_vals, q):
-    if not sorted_vals:
-        return None
-    if len(sorted_vals) == 1:
-        return sorted_vals[0]
-    pos = q * (len(sorted_vals) - 1)
-    lo = int(math.floor(pos))
-    hi = min(lo + 1, len(sorted_vals) - 1)
-    frac = pos - lo
-    return sorted_vals[lo] * (1 - frac) + sorted_vals[hi] * frac
-
-
-class Distribution:
-    """上限付きサンプル保持の分布統計 (ms等の数値列)。"""
-
-    def __init__(self, cap=20000):
-        self.cap = cap
-        self.vals = []
-        self.count = 0
-        self._stride = 1
-
-    def add(self, v):
-        if v is None or (isinstance(v, float) and not math.isfinite(v)):
-            return
-        self.count += 1
-        if self.count % self._stride == 0:
-            self.vals.append(float(v))
-        if len(self.vals) >= self.cap:
-            # 間引いて保持上限を守る (分布形状は概ね維持)
-            self.vals = self.vals[::2]
-            self._stride *= 2
-
-    def summary(self, ndigits=1):
-        if not self.vals:
-            return {"count": self.count}
-        s = sorted(self.vals)
-        def r(x):
-            return round(x, ndigits) if x is not None else None
-        return {
-            "count": self.count,
-            "mean": r(sum(s) / len(s)),
-            "p50": r(_percentile(s, 0.50)),
-            "p95": r(_percentile(s, 0.95)),
-            "p99": r(_percentile(s, 0.99)),
-            "min": r(s[0]),
-            "max": r(s[-1]),
-        }
+from musephone.common.stats import (  # noqa: E402,F401 再エクスポート
+    Distribution, _percentile,
+)
 
 
 class JitterEstimator:
