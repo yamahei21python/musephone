@@ -43,6 +43,7 @@
 | `jobs.py` | 承認ガード付きジョブキュー（SQLite） |
 | `metrics.py` / `event_log.py` / `observability.py` | 計測サマリ、構造化ログ、観測（通話終了理由 DisconnectCause・電波状態） |
 | `net_diag.py` | ネットワーク診断（`ss -ti` のTCP統計、秒次帯域、定期pingのRTT/loss） |
+| `relay_diag.py` | 中継停滞計装（TCP_INFO/DERP経路/キュー/スループット）とsummary自動判定 |
 | `echo_metrics.py` | エコー相関の時系列計算（ダウンサンプル、窓別相関、最大相関） |
 | `call.py` | ADB発信制御CLI（dry-run既定） |
 | `bt.py` | BlueZ/Xperia ADB低レベル操作、BtResetter、btmon記録 |
@@ -103,6 +104,34 @@ python3 volume_control.py down --presses 1 --yes
 - Pi側 `session-*-events.jsonl` に `telephony`、`call_end_snapshot` を残す。`pi_metrics` には `telephony`・`call_end_snapshots` が入る。
 - 計測サマリ（`{prefix}-summary.json` / `.md`）には `bandwidth_bps`、`ping`、`tcp_stats`、`tcp_stats_samples`、`echo_correlation`（`max_corr`・`lag_ms`・窓別 `windows`・`n_windows`）が入る。
 - 交換間隔: telephony 15秒、tcp_stats 10秒、ping 5秒、アプリ帯域 0.5秒 tick。
+
+### 中継停滞計装と判定 (2026-12-21)
+
+LINEテストで約195秒間 Pi→VM が実質停止し一括流入する停滞があり、
+帯域飽和ではない形だったため、停滞箇所を特定できる計装を入れた。
+
+- 音声送信は有界キュー (既定保持1.5秒) 経由の非同期送信。
+  TCP停滞時も録音/Liveスレッドはブロックせず、古い音声バッチは
+  破棄して最新のみ送る。受信側も相対キューイング遅延2秒超の
+  フレームを破棄する (録音・統計には残す)。
+- Opusは電話16kbps / LINE既定12kbps (`MUSEPHONE_OPUS_BITRATE` /
+  `MUSEPHONE_OPUS_BITRATE_EXTERNAL` で変更可)。停滞は帯域起因で
+  なかったため大幅な低ビットレート化はせず、LINEのみ保険で12kbps。
+- 記録項目 (電話/LINE共通スキーマ、summaryの `mode` で比較):
+  方向別スループット1秒時系列 (audio/ctrl別)、ping RTT分布、
+  TCP_INFO (rtt/cwnd/unacked/retrans・再送率)、カーネル未送信量、
+  送信キュー滞留・破棄数・sendallブロック時間、受信キューイング
+  遅延分布、DERP/直結と切替イベント、デフォルトIF、Pi CPU/温度、
+  BTリンク品質/RSSI、SCOフレーム間隔分布、Live応答遅延分布、
+  ゲート解放時刻・理由、相手/AI音声レベル分布。
+- イベント: VM `relay_diag_vm` (2秒毎) / `relay_stall_vm`、
+  Pi `relay_diag_pi` (5秒毎) / `relay_stall_pi` / `path_state` (15秒毎) /
+  `path_transition`。停滞検出時はその場のTCP・経路・ルートを残す。
+- summary末尾に `diagnosis` (判定セクション): 回線/経路・TCP/BT・Pi/
+  Live/ゲート・音声レベルの各領域を culprit/suspect/ok/unknown で
+  根拠付き提示し、`primary_next_fix` に次に直すべき箇所を1つ出す。
+  Markdownサマリにも判定表が出る。sessions-indexにも
+  mode・判定主因・破棄数・最大キューイング遅延が入る。
 - 肥大防止: `call_end_snapshots` 上限10件、`tcp_stats_samples` 上限60件。
 - 番号は末尾4桁のみ、Telecom dump の生文字列は保存しない（既存 sanitize 方針）。
 
