@@ -5,11 +5,10 @@
 Live再接続・ナレーション判定・無音監視は test_call.Orchestrator に残す。
 """
 import json
-import math
 import os
-import struct
 import time
 
+import echo_metrics
 from event_log import sanitize
 from metrics import append_index, render_summary_markdown
 
@@ -110,30 +109,16 @@ def echo_correlation(orch):
             not orch.user_pcm:
         return None
     try:
-        def ds(pcm):
-            n = len(pcm) // 2
-            s = struct.unpack(f"<{n}h", pcm[:n * 2])
-            return [sum(s[i:i + 4]) / 4
-                    for i in range(0, len(s) - 3, 4)]
-        user, ai = ds(bytes(orch.user_pcm)), ds(bytes(orch.ai_pcm))
         # 相手録音の開始はrecorder_started相当。first_ai_atとの
         # 差を概算オフセットとし、前後を走査する。
         rec_t = orch.timing.marks.get("recorder_started", 0.0)
         base = int((orch.first_ai_at - rec_t) * 4000)
-        ai_energy = math.sqrt(sum(y * y for y in ai)) or 1.0
-        best, best_lag = 0.0, None
-        for lag_ms in range(-500, 2001, 50):
-            start = base + int(lag_ms / 1000 * 4000)
-            seg = user[start:start + len(ai)]
-            if len(seg) < len(ai) // 2:
-                continue
-            den = math.sqrt(sum(x * x for x in seg)) * ai_energy
-            if not den:
-                continue
-            corr = sum(x * y for x, y in zip(seg, ai)) / den
-            if corr > best:
-                best, best_lag = corr, lag_ms
-        return {"max_corr": round(best, 3), "lag_ms": best_lag}
+        res = echo_metrics.windowed_echo_correlation(
+            bytes(orch.user_pcm), bytes(orch.ai_pcm), base)
+        best, best_lag = res["overall"]
+        return {"max_corr": round(best, 3), "lag_ms": best_lag,
+                "windows": res["windows"],
+                "n_windows": res["n_windows"]}
     except Exception:
         return None
 
