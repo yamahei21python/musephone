@@ -137,6 +137,14 @@ class TestDumpAndWait(unittest.TestCase):
 
 
 class TestActions(unittest.TestCase):
+    def test_adb_nonzero_raises_with_detail(self):
+        result = subprocess.CompletedProcess(
+            args=[], returncode=1, stdout="", stderr="device offline")
+        with mock.patch.object(ac.subprocess, "run",
+                               return_value=result):
+            with self.assertRaisesRegex(RuntimeError, "device offline"):
+                ac.adb("shell", "echo", "x")
+
     def test_home_default_subprocess(self):
         logs = []
         with mock.patch.object(ac.subprocess, "run") as run:

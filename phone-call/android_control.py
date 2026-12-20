@@ -30,9 +30,14 @@ HOME_KEYEVENT = 3
 
 
 def adb(*args, timeout=30):
-    """adb コマンドを実行し stdout を返す。"""
+    """adb コマンドを実行し stdout を返す。失敗時は RuntimeError。"""
     r = subprocess.run(["adb"] + list(args), capture_output=True,
                        text=True, timeout=timeout)
+    if r.returncode != 0:
+        detail = (r.stderr or r.stdout or "").strip()
+        raise RuntimeError(
+            f"adb failed rc={r.returncode}"
+            + (f": {detail}" if detail else ""))
     return r.stdout
 
 

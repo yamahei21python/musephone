@@ -209,11 +209,13 @@ def set_discoverable_pairable(on):
 
 
 def _node_center(node):
-    b = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', node)
-    if not b:
-        return None
-    x1, y1, x2, y2 = (int(v) for v in b.groups())
-    return (x1 + x2) // 2, (y1 + y2) // 2
+    """旧 import 互換。中心座標の計算は android_control に委譲する。"""
+    if isinstance(node, str):
+        parsed = android_control.parse_nodes(node)
+        if len(parsed) != 1:
+            return None
+        node = parsed[0]
+    return android_control.node_center(node)
 
 
 def parse_tap_target(xml, name=None):
