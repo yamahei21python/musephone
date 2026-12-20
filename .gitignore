@@ -55,6 +55,8 @@ phone-call/musephone.env
 recordings/
 tmp-*
 state.json
+state.json.lock
+.state.*.tmp
 search_state.json
 logs/
 venv/

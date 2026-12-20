@@ -277,6 +277,12 @@ def sweep_expired_leases(conn):
             changed = True
     if changed:
         conn.commit()
+    elif rows:
+        # 条件付きUPDATEが全滅した (他writerが先に状態を変えた) 場合でも、
+        # no-op UPDATE は暗黙の書き込みトランザクションを開いたままにする。
+        # commit/rollback で閉じないと、リクエスト終了まで書き込みロックを
+        # 握り続け、他のwriterを busy_timeout まで待たせる。
+        conn.rollback()
 
 
 def job_view(row):

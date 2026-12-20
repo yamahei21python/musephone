@@ -438,6 +438,8 @@ class QueueServerTest(unittest.TestCase):
             row = conn.execute("SELECT state FROM jobs WHERE id=?", (job_id,)).fetchone()
             self.assertEqual(fired["n"], 1)
             self.assertEqual(row["state"], "done")
+            # 0行UPDATEでも暗黙トランザクションを残さない (書き込みロック解放)
+            self.assertFalse(conn.in_transaction)
             conn.close()
 
     def test_sweep_skips_reclaimed_lease(self):
@@ -474,6 +476,8 @@ class QueueServerTest(unittest.TestCase):
             self.assertEqual(fired["n"], 1)
             self.assertEqual(row["state"], "claimed")
             self.assertEqual(row["claimed_at"], fresh)
+            # 0行UPDATEでも暗黙トランザクションを残さない (書き込みロック解放)
+            self.assertFalse(conn.in_transaction)
             conn.close()
 
     def test_cancel_race_does_not_cancel_newly_claimed_job(self):
