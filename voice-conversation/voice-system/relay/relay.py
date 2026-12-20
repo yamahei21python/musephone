@@ -161,7 +161,10 @@ class H(BaseHTTPRequestHandler):
         header = self.headers.get("Authorization", "")
         if not header.startswith("Bearer "):
             return False
-        return compare_digest(header[7:].strip(), tok)
+        # HTTPヘッダはlatin-1で復号されるため、strのcompare_digestが
+        # 非ASCIIでTypeErrorにならないようbytesへ戻して比較する。
+        supplied = header[7:].strip().encode("latin-1", "replace")
+        return compare_digest(supplied, tok.encode("utf-8"))
 
     def _body(self):
         # Returns None for an invalid or oversized Content-Length; the

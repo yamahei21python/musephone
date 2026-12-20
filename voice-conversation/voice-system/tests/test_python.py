@@ -321,6 +321,14 @@ class QueueServerTest(unittest.TestCase):
                     resp = raw_request_expect_eof(port, req)
                     self.assertIn(b" 401 ", resp, path)
 
+    def test_non_ascii_bearer_header_is_401_not_500(self):
+        # 非ASCIIヘッダで str compare_digest が TypeError → 500 にならない
+        with tempfile.TemporaryDirectory() as tmp:
+            qs = self._load(tmp)
+            with running_server(qs.Handler) as port:
+                code, _ = http_json(port, "GET", "/status", token="\xff")
+                self.assertEqual(code, 401)
+
     def test_concurrent_complete_and_fail_only_one_wins(self):
         token = "t" * 32
         with tempfile.TemporaryDirectory() as tmp:
@@ -379,6 +387,14 @@ class RelayServerTest(unittest.TestCase):
                        b"Content-Length: 5\r\n\r\nAAAAA")
                 resp = raw_request_expect_eof(port, req)
                 self.assertIn(b" 401 ", resp)
+
+    def test_non_ascii_bearer_header_is_401_not_500(self):
+        # 非ASCIIヘッダで str compare_digest が TypeError → 500 にならない
+        with tempfile.TemporaryDirectory() as tmp:
+            relay = self._load(tmp)
+            with running_server(relay.H) as port:
+                code, _ = http_json(port, "GET", "/status", token="\xff")
+                self.assertEqual(code, 401)
 
     def test_token_mailbox_rmw_is_atomic(self):
         token = "t" * 32

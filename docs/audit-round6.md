@@ -77,6 +77,10 @@ skip は 5 のまま（既知: 録音 fixture 4 + 実網 1）。
 - 回帰テストは各指摘の担当モジュールの `tests/` へ追加（既存テストは削除・弱体化なし）
 - ゲート: `ruff check .` 0 / `sh scripts/check_secrets.sh` exit 0 /
   `sh scripts/test_all.sh` 全 suite PASS / `compileall` OK / `bash -n` OK
+- レビュー追補 (監査修正コミットのレビューで発見): `queue_server.py` / `relay.py` の
+  認証も非ASCII `Authorization` ヘッダで `compare_digest` が TypeError → 500 に
+  なっていたため bytes 比較へ統一。回帰テスト2件を追加
+  (voice-system Python 39 → 41)。
 
 ## 6. 残ハザード（次ラウンドへ）
 

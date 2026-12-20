@@ -397,7 +397,10 @@ class Handler(BaseHTTPRequestHandler):
         header = self.headers.get("Authorization", "")
         if not header.startswith("Bearer "):
             return False
-        return compare_digest(header[7:].strip(), DEVICE_TOKEN)
+        # HTTPヘッダはlatin-1で復号されるため、strのcompare_digestが
+        # 非ASCIIでTypeErrorにならないようbytesへ戻して比較する。
+        supplied = header[7:].strip().encode("latin-1", "replace")
+        return compare_digest(supplied, DEVICE_TOKEN.encode("utf-8"))
 
     def _prime_body(self):
         """Read a POST body once, up front (cached per request).
