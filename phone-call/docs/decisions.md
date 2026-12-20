@@ -349,6 +349,6 @@ LINE発信経路の誤発信防止・放置通話防止・watchdog/終了検知�
 - `pi_ssh.py` (新規): Pi向けSSHオプション組み立て (`ssh_base`) を `session_connect.py` と `line_call.py` で共有。
   `session_connect` は既存の接続条件 (`ConnectTimeout=20`、strict/batch/proxyなし)、`line_call` は既存条件
   (`ConnectTimeout=25`、strict/batch/proxyあり) を維持。
-- テスト: `tests/test_android_control.py` (25本)、`tests/test_pi_ssh.py` (4本)。既存テストは `adb`/`subprocess` patch 互換を維持。
+- テスト: `tests/test_android_control.py` (26本)、`tests/test_pi_ssh.py` (4本)。既存テストは `adb`/`subprocess` patch 互換を維持。
 - 意図的に残した別系統: `call.py` は dry-run 既定の独立した電話発信CLI (serial指定・承認フロー) のため `android_control` へ統合しない。
 - 出典: `android_control.py` (`main`, `home`, `parse_nodes`, `dump_nodes`, `wait_for`, `tap_node`, `screenshot`, `launch_app`, `force_stop`, `send_keyevent`)、`pi_ssh.py` (`ssh_base`)、`line_dial_pi.py`、`bt.py` (`go_home`, `xperia_tap_connect`, `parse_tap_target`)、`android.py` (`hangup`, `hangup_line`)、`line_call.sh`、`session_connect.py`、`line_call.py`。
