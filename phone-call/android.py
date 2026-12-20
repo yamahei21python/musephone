@@ -161,6 +161,19 @@ def hangup(log=None):
             log("hangup error", e)
 
 
+def hangup_line(log=None):
+    """LINEアプリを force-stop して通話を確実に終了する (LINE VoIP用)。"""
+    try:
+        subprocess.run(["adb", "shell", "am", "force-stop",
+                        "jp.naver.line.android"],
+                       capture_output=True, timeout=10)
+        if log:
+            log("line hangup sent")
+    except Exception as e:
+        if log:
+            log("line hangup error", e)
+
+
 def ensure_hangup(dialed, call_state, hangup_fn, log=None):
     """発信済みで通話が残っていれば必ず切断する (放置通話防止)。"""
     if not dialed:
