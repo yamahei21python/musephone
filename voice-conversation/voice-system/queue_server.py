@@ -359,6 +359,7 @@ def issue_live_token():
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 10
 
     def log_message(self, fmt, *args):  # keep logs free of headers/credentials
         pass
@@ -854,6 +855,8 @@ class Handler(BaseHTTPRequestHandler):
                 pass
         except (BrokenPipeError, ConnectionResetError):
             pass
+        except (TimeoutError, OSError):
+            self.close_connection = True
         except Exception as exc:  # never leave a keep-alive request hanging
             try:
                 self._send(500, {"error": f"internal: {type(exc).__name__}"})

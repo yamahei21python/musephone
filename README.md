@@ -59,9 +59,10 @@ Tailscale tailnet, plus a phone-style voice conversation system on top of it
 |---|---|
 | `musephone/` | 共通層（`common/adb.py` = ADB UI操作、`common/dsp.py`、`common/framing.py` = Pi⇔VM フレーミング、`common/ssh.py`、`common/tunnel.py`）。phone-call 側の旧名モジュールは後方互換シム |
 | `dedicated-phone/phone-bridge/` | ADB 越しの端末操作。`phone.py`（操作）、`forwarder.py`（CONNECT 中継）、`watchdog.py`（監視）、`posts_lib.py` / `x_search.py`（X の収集）。配備先: `~/musephone/dedicated-phone/phone-bridge/`（実機未検証） |
-| `phone-call/` | 専用端末を「電話」として使う音声会話システム。`README.md` にモジュール構成・セットアップ、`DESIGN.md` に設計、`docs/decisions.md` に実測根拠 |
-| `scripts/` | `test_all.sh`（全 suite 実行）、`check_secrets.sh`（秘密値・禁止ファイル検査） |
-| `voice-conversation/voice-system/` | 音声会話の本体。`queue_server.py`（台帳）、`relay/relay.py`（端末側の中継）、`client.html`（通話クライアント）、`voice_worker.py`（STT＋相槌） |
+| `phone-call/` | 専用端末を「電話」として使う音声会話システム。`README.md` にモジュール構成・セットアップ、`DESIGN.md` に設計、`docs/decisions.md` に実測根拠。代表モジュール: `test_call.py` / `store_call.py` / `pi_bridge.py` / `bt_control.py` / `volume_control.py` / `android_control.py` / `precheck.py` / `pi_ssh.py` |
+| `scripts/` | `test_all.sh`（全 suite 並列実行）、`check_secrets.sh`（秘密値・禁止ファイル検査） |
+| `voice-conversation/voice-system/` | 音声会話の本体。`queue_server.py`（台帳）、`relay/relay.py`（端末側の中継）、`relay/vm_poller.py`（VM側ポーラ）、`client.html`（通話クライアント）、`voice_worker.py`（STT＋相槌）、`token_keeper.py`（Liveトークン補充）、`diag.py`（構造化ログ・マスク）、`retry.py`（バックオフ） |
+| `docs/audit-round8.md` | 実機未検証一覧 U1〜U16 の正本、ラウンド8 の修正ログ・ゲート実測（`audit-round6.md` / `audit-round7.md` は履歴文書） |
 | `voice-conversation/live-test/` | Gemini Live の挙動を確かめた使い捨てプローブ群。設計判断の根拠がここにある |
 | `voice-conversation/stt-test/` | STT のベンチマーク |
 | `REVIEW-20261030.md` | 全ファイル精読による棚卸し。バグ 22 件・不要ファイル 14 件・改善提案 15 件と、その対応結果 |
@@ -96,11 +97,16 @@ Gemini の API キーは環境変数 `GEMINI_API_KEY` か `.gemini_key`（600 �
 
 ## テスト
 
-全 suite をまとめて実行する（ネットワーク・実機不要）。
+全 suite をまとめて実行する（4 suite 並列、ネットワーク・実機不要）。
 
 ```sh
 sh scripts/test_all.sh
 ```
+
+実測件数（ラウンド8後）: musephone/common 149 / phone-bridge 33 /
+phone-call 519（skip 5: 録音 fixture 4 + 実網 1）/ voice-system Python 63 +
+client checks 88（合計 Python 764）。client checks は `node` 必須
+（無い環境では skip）。最新のゲート実測は `docs/audit-round8.md` を参照。
 
 phone-call だけ実行する場合:
 
@@ -119,8 +125,9 @@ cd phone-call && python3 -m unittest discover -s tests -q
 ## セキュリティ上の前提
 
 - ADB は端末の全権。tailnet 内に限定し、第三者と共有しないこと
-- 台帳サービスは全エンドポイントで Bearer 認証。`/health` と `/client` のみ公開
-- 中継はトークン未設定時に全保護エンドポイントを拒否する（fail-closed）
+- 台帳サービスは全エンドポイントで Bearer 認証。公開は `/health` / `/client` と `/pub/*` の明示 allowlist（`setup.sh` / `relay.py` / `relay-run.sh` / `client.html`）のみ
+- 中継はトークン未設定時に全保護エンドポイントを拒否する（fail-closed）。公開は `/health` / `/client` と localhost 限定の `/setup/token/<hex>`（トークン未設定時のみ）
+- 実機未検証（token 権限・公開エンドポイント）は `docs/audit-round8.md` U12 を参照
 - 診断ログは資格情報らしいキーを書く前にマスクする（`diag.py`）
 - コミット時の秘密値混入検査: `git config core.hooksPath .githooks`（`.githooks/pre-commit` が `scripts/check_secrets.sh` を実行）
 

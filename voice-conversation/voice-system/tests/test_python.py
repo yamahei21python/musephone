@@ -336,6 +336,25 @@ class QueueServerTest(unittest.TestCase):
                 self.assertNotEqual(proc.returncode, 0, repr(content))
                 self.assertIn("token", (proc.stderr + proc.stdout).lower())
 
+    def test_stalled_body_get_times_out_and_closes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            qs = self._load(tmp)
+            self.assertEqual(qs.Handler.timeout, 10)
+            old = qs.Handler.timeout
+            qs.Handler.timeout = 0.3
+            try:
+                with running_server(qs.Handler) as port:
+                    token = "t" * 32
+                    req = ("POST /jobs HTTP/1.1\r\nHost: x\r\n"
+                           f"Authorization: Bearer {token}\r\n"
+                           "Content-Length: 5\r\n\r\n").encode()
+                    start = time.monotonic()
+                    resp = raw_request_expect_eof(port, req, timeout=2)
+                    self.assertLess(time.monotonic() - start, 2.0)
+                    self.assertNotIn(b" 500 ", resp)
+            finally:
+                qs.Handler.timeout = old
+
     def test_401_closes_connection_when_body_unread(self):
         with tempfile.TemporaryDirectory() as tmp:
             qs = self._load(tmp)
@@ -534,6 +553,23 @@ class RelayServerTest(unittest.TestCase):
         relay.init_db()
         relay.log_event = lambda msg: None
         return relay
+
+    def test_stalled_body_get_times_out_and_closes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            relay = self._load(tmp)
+            self.assertEqual(relay.H.timeout, 10)
+            old = relay.H.timeout
+            relay.H.timeout = 0.3
+            try:
+                with running_server(relay.H) as port:
+                    req = (b"GET /health HTTP/1.1\r\nHost: x\r\n"
+                           b"Content-Length: 5\r\n\r\n")
+                    start = time.monotonic()
+                    resp = raw_request_expect_eof(port, req, timeout=2)
+                    self.assertLess(time.monotonic() - start, 2.0)
+                    self.assertNotIn(b" 500 ", resp)
+            finally:
+                relay.H.timeout = old
 
     def test_401_closes_connection_with_unread_body(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -811,29 +847,43 @@ class InstallServiceTest(unittest.TestCase):
                                   capture_output=True, text=True, timeout=20)
             unit_path = os.path.join(unit_dir, "voice-queue.service")
             unit = None
+            mode = None
             if os.path.exists(unit_path):
+                mode = os.stat(unit_path).st_mode & 0o777
                 with open(unit_path) as fh:
                     unit = fh.read()
             calls = ""
             if os.path.exists(log):
                 with open(log) as fh:
                     calls = fh.read()
-            return proc, unit, calls
+            return proc, unit, calls, mode
 
     def test_missing_proxy_fails_before_writing_unit(self):
-        proc, unit, calls = self._run(None)
+        proc, unit, calls, mode = self._run(None)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("HTTPS_PROXY is not set", proc.stderr)
         self.assertIsNone(unit)
+        self.assertIsNone(mode)
         self.assertEqual(calls, "")
 
     def test_proxy_is_baked_into_unit(self):
-        proc, unit, calls = self._run("http://proxy.example:3128")
+        proc, unit, calls, mode = self._run("http://proxy.example:3128")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIsNotNone(unit)
+        self.assertEqual(oct(mode), "0o600")
         self.assertIn("Environment=HTTPS_PROXY=http://proxy.example:3128", unit)
         self.assertIn("Environment=https_proxy=http://proxy.example:3128", unit)
         self.assertIn("restart voice-queue.service", calls)
+
+    def test_unit_is_0600_and_proxy_credentials_not_printed(self):
+        secret = "s3cr3t-pass"
+        proxy = f"http://user:{secret}@proxy.example:3128"
+        proc, unit, calls, mode = self._run(proxy)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(oct(mode), "0o600")
+        self.assertIn(proxy, unit)
+        self.assertNotIn(secret, proc.stdout + proc.stderr)
+        self.assertNotIn(secret, calls)
 
 
 class SetupScriptTest(unittest.TestCase):

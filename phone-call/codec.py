@@ -163,10 +163,3 @@ class PcmMockCodec:
     def close(self):
         pass
 
-
-def make_codec():
-    """libopusを優先し、利用不可時はPCMモックへフォールバックする。"""
-    try:
-        return OpusCodec()
-    except (OSError, RuntimeError):
-        return PcmMockCodec()

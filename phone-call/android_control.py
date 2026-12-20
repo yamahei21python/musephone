@@ -31,9 +31,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from musephone.common import adb as _adb_mod
 from musephone.common.adb import (
     UI_XML_PATH,
-    HOME_KEYEVENT,
-    _adb,
-    _adb_run,
     adb,
     adb_exec,
     home,

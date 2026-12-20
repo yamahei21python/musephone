@@ -17,10 +17,10 @@ import os
 import sys
 import threading
 import time
-import wave
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gemini_live import RealLiveClient, parse_server_message, resample_24k_to_16k
+from report import write_wav
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CLERK_LINES = [
@@ -190,14 +190,6 @@ def wait_turn_end(rx: Receiver, gate: GatedPlayer, since_t: float,
             return "turn_complete+quiet" if completes else "quiet"
         time.sleep(0.1)
     return "timeout"
-
-
-def write_wav(path, pcm16k: bytes, rate=16000):
-    with wave.open(path, "wb") as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(rate)
-        w.writeframes(pcm16k)
 
 
 def main():

@@ -368,7 +368,7 @@ LINE発信経路の誤発信防止・放置通話防止・watchdog/終了検知�
 - 秘密値混入防止: `scripts/check_secrets.sh` + `.githooks/pre-commit`。有効化は `git config core.hooksPath .githooks`。
   staged/tracked の実値パターン (`sk-` / `AIza` / `ghp_` / `BEGIN ... PRIVATE KEY` / `Authorization: Bearer`) と
   禁止ファイル名を検査し、秘密値本体は出力せずパスと行番号のみ表示、違反時 exit 1。
-- lint: `ruff.toml` (`E4`/`E7`/`E9`/`F`、シムの再エクスポート・`import *`・`E402` を例外)。CI は `scripts/test_all.sh` のみで ruff は載せない。
+- lint: `ruff.toml` (`E4`/`E7`/`E9`/`F`、シムの再エクスポート・`import *`・`E402` を例外)。CI は `secret check` → `ruff==0.15.11` (`ruff check .`) → `scripts/test_all.sh` の順。`setup-python` 3.12 / `setup-node` 22 で client suite も実行。
 - 出典: `musephone/common/`、`phone-call/*.py` シム群、`scripts/check_secrets.sh`、`.githooks/pre-commit`、`ruff.toml`、`.github/workflows/test.yml`、`phone-call/musephone-bridge.service`、`phone-call/LINE-CALL.md`。
 
 ## 19. モジュール名・構成の整理 (2026-12-21)
@@ -390,3 +390,19 @@ LINE発信経路の誤発信防止・放置通話防止・watchdog/終了検知�
 - `resolve_adb` の優先順位を明文化。
 - `dedicated-phone` の `install-service.sh` / `posts_lib.py` を位置基準化。
 - 実機での新パス配備は未検証。
+
+## 22. 監査ラウンド6/7/8 の修正概要と最終状態 (2026-12-21)
+
+- 監査記録: `docs/audit-round6.md`（静的/純関数、P1 1 / P2 21 / P3 28）、`docs/audit-round7.md`（並行・リソース・例外・秘密、P2 16 / P3 30）、`docs/audit-round8.md`（最終確認・review7 追補・死コード C1〜C7・残ハザード H1〜H5・結合テスト T1〜T5・ゲート実測）。
+- 主要修正:
+  - 認証 fail-closed: 空 `.auth_token` 拒否、非 ASCII `Authorization` ヘッダは bytes 比較、`/pub/*` は明示 allowlist のみ、relay `/setup/token/<hex>` は localhost かつ token 未設定時のみ。
+  - HTTP: 401/413 時の未読ボディ drain と keep-alive desync 修正、負の Content-Length 拒否、ハンドラ `timeout=10` で body drain 停止時は接続 close。
+  - Live/音声: 再接続世代管理・goAway 窓の旧切断通知隔離・終了後再接続抑止、`NarrationFilter` 共有排他、受信ループ終了保証、再接続前 `_pre_gate_ai_suppressed` リセット、PONG/例外隔離。
+  - Pi/BT: 録音/再生ノード残存の後始末、`Popen` 後始末、dial TimeoutExpired での受信スレッド生存、SCO residual 発信拒否、`btmon`/Opus 解放、音量計画。
+  - 観測/秘密: `sanitize` / `observability` の電話・UUID・MAC・Bearer・`HTTPS_PROXY` 認証情報マスク、`EventLog.close()` の終端化、`PingTracker.note_ping` を送信前記録＋`discard_ping`。
+  - DB/配備: `BEGIN IMMEDIATE`＋条件付き UPDATE＋rollback で jobs/queue/relay の原子性、sweep 0行 UPDATE のロック解放、`state.json` flock＋原子更新、token 0600、`install-service.sh` の `umask 077`（生成 unit 0600）、`.gitignore` に `state.json.lock` / `.state.*.tmp`。
+  - 共通化: `musephone/common/` 集約（adb/dsp/framing/ssh/tunnel）、`resolve_adb` 優先順位、`report.write_wav` 共有（`rate=16000`）、シム再エクスポート縮小。
+- テスト・ゲート実測（ラウンド8後）: musephone/common 149 / phone-bridge 33 / phone-call 519（skip 5）/ voice-system Python 63 / client 88 checks、`ruff check .` 0、`check_secrets.sh` exit 0、`test_all.sh` 全 PASS（4 suite 並列）。
+- 実機未検証は `docs/audit-round8.md` の U1〜U16 を正本とする（U9 `state.json` flock 実 FS、U10 `AdbTarget` 再接続、U11 `resolve_adb`、U12 token 権限、U13 client PTT、U14 SQLite 並行、U15 PII マスク実ログ、U16 ping/`ss -ti` を含む）。全項目「実機未検証」。
+- 残ハザード: queue payload `instruction` と `gemini_live.build_system_prompt` の対応（未変更）、round7 の構造改革候補（Live 状態機械、AudioProcessManager、サニタイザ単一化、SQLite contextmanager、HTTP ボディ境界共通化）。
+- 出典: `docs/audit-round6.md`、`docs/audit-round7.md`、`docs/audit-round8.md`、`.github/workflows/test.yml`、`scripts/test_all.sh`、`scripts/check_secrets.sh`、`musephone/common/`、`phone-call/*.py`、`voice-conversation/voice-system/`、`dedicated-phone/phone-bridge/`。

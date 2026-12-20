@@ -9,7 +9,6 @@ import json
 import sqlite3
 import time
 
-STATES = ("queued", "dialing", "talking", "done", "failed")
 TRANSITIONS = {
     "queued": {"dialing", "failed"},
     "dialing": {"talking", "failed", "queued"},   # queued戻し=再試行

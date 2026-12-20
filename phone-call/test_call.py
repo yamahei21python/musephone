@@ -282,17 +282,23 @@ class Orchestrator:
         self.send_ctrl({"cmd": "hangup"})
 
     def send_ping(self):
-        """VM/Pi時計ずれ推定用ping (pongでclock_syncを記録)。"""
+        """VM/Pi時計ずれ推定用ping (pongでclock_syncを記録)。
+
+        pongが送信処理の戻り前に到着し得るため pending 登録を送信前に置く。
+        送信失敗時は discard_ping で未記録に戻す。
+        """
         wall = time.time()
-        try:
-            self.send_ctrl({"cmd": "ping", "vm_send_wall": wall})
-        except Exception as e:
-            self.log("ping_error", e)
-            return
-        self._last_ping_at = wall
         ps = getattr(self, "ping_stats", None)
         if ps is not None:
             ps.note_ping(wall)
+        try:
+            self.send_ctrl({"cmd": "ping", "vm_send_wall": wall})
+        except Exception as e:
+            if ps is not None:
+                ps.discard_ping(wall)
+            self.log("ping_error", e)
+            return
+        self._last_ping_at = wall
 
     def send_batch(self, payloads):
         self.ai_send_stats.note_batch(self.now())

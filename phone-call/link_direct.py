@@ -12,7 +12,6 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 from musephone.common.tunnel import (  # noqa: E402,F401
-    DEFAULT_PROXY_PORT,
     PI_HOST,
     connect_direct,
 )

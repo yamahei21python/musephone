@@ -109,6 +109,22 @@ class TestPingTracker(unittest.TestCase):
     def test_zero_sent(self):
         self.assertIsNone(net_diag.PingTracker().summary())
 
+    def test_discard_ping_not_recorded(self):
+        # 送信失敗分の pending 除去と送信数復元 (未記録のまま)
+        p = net_diag.PingTracker()
+        p.note_ping(1.0)
+        p.note_ping(2.0)
+        p.discard_ping(1.0)
+        self.assertEqual(p.sent, 1)
+        self.assertNotIn(1.0, p._pending)
+        p.discard_ping(999.0)  # 未知キーは無視
+        self.assertEqual(p.sent, 1)
+        p.note_pong(2.0, 2.1)
+        s = p.summary()
+        self.assertEqual(s["sent"], 1)
+        self.assertEqual(s["received"], 1)
+        self.assertEqual(s["lost"], 0)
+
     def test_pending_prune(self):
         p = net_diag.PingTracker(pending_max_age_s=60.0)
         p.note_ping(0.0)
@@ -176,6 +192,64 @@ class TestOrchestratorNetDiag(unittest.TestCase):
             try:
                 os.remove(os.path.join(test_call.HERE,
                                        "test-netdiag-events.jsonl"))
+            except OSError:
+                pass
+
+    def test_send_ping_pong_before_return(self):
+        # H2: pong が send_ctrl の戻り前に到着しても received=1・loss 0
+        orch = test_call.Orchestrator(
+            dial=False, save_prefix="test-netdiag-pongrace")
+        sent = []
+        try:
+            def fake_send_ctrl(obj):
+                sent.append(obj)
+                if obj.get("cmd") == "ping":
+                    w = obj["vm_send_wall"]
+                    orch.on_ctrl({"event": "pong", "vm_send_wall": w,
+                                  "pi_recv_wall": w + 0.01,
+                                  "pi_send_wall": w + 0.02})
+            orch.send_ctrl = fake_send_ctrl
+            orch.send_ping()
+            self.assertEqual(len(sent), 1)
+            s = orch.ping_stats.summary()
+            self.assertEqual(s["sent"], 1)
+            self.assertEqual(s["received"], 1)
+            self.assertEqual(s["lost"], 0)
+        finally:
+            orch.elog.close()
+            try:
+                os.remove(os.path.join(
+                    test_call.HERE, "test-netdiag-pongrace-events.jsonl"))
+            except OSError:
+                pass
+
+    def test_send_ping_exception_leaves_sent_unchanged(self):
+        # H2: 送信例外時は pending を除去し sent を増やさない
+        orch = test_call.Orchestrator(
+            dial=False, save_prefix="test-netdiag-sendfail")
+        sent = []
+        try:
+            orch.send_ctrl = lambda obj: sent.append(obj)
+            orch.send_ping()
+            ok_wall = sent[0]["vm_send_wall"]
+            self.assertEqual(orch.ping_stats.sent, 1)
+            failed = []
+
+            def fail_send(obj):
+                failed.append(obj.get("vm_send_wall"))
+                raise OSError("send ng")
+            orch.send_ctrl = fail_send
+            orch.send_ping()
+            self.assertEqual(len(failed), 1)
+            self.assertEqual(orch.ping_stats.sent, 1)  # 失敗分は未記録
+            self.assertNotIn(failed[0], orch.ping_stats._pending)
+            self.assertIn(ok_wall, orch.ping_stats._pending)
+            self.assertEqual(len(orch.ping_stats._pending), 1)
+        finally:
+            orch.elog.close()
+            try:
+                os.remove(os.path.join(
+                    test_call.HERE, "test-netdiag-sendfail-events.jsonl"))
             except OSError:
                 pass
 

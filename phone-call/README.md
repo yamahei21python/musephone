@@ -132,7 +132,7 @@ python3 volume_control.py down --presses 1 --yes
    有効にする。端末はUSBでPiへ接続し、ADB認可を済ませる。
 3. Pi側に `~/.config/musephone/token`（権限600）を作成し、
    `musephone-bridge.service` をsystemd user serviceとして有効化する
-   （unit は `%h/musephone/phone-call` = リポジトリルートの `phone-call` を前提。実機での新パス配備は未検証）。
+   （unit は `%h/musephone/phone-call` = リポジトリルートの `phone-call` を前提。実機での新パス配備は未検証: `docs/audit-round8.md` U6）。
 4. サーバ側で環境変数を設定する:
    - `GEMINI_API_KEY`: Gemini APIキー
    - `HTTPS_PROXY`: VM→Pi直結TCP（`link_direct.py`）が必須で読むruntimeプロキシURL
@@ -161,6 +161,9 @@ python3 volume_control.py down --presses 1 --yes
 cd phone-call
 python3 -m unittest discover -s tests
 ```
+
+実測（ラウンド8後）: `Ran 519 tests` / `OK (skipped=5)`。
+skip 内訳は録音フィクスチャ 4 + 実網 1。最新のゲート実測は `docs/audit-round8.md` を参照。
 
 ## 運用 (GH正本・クローン方式)
 

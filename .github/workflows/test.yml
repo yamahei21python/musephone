@@ -15,6 +15,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: secret check
         run: sh scripts/check_secrets.sh
-      - run: sh scripts/test_all.sh
+      - name: lint
+        run: |
+          python -m pip install --disable-pip-version-check ruff==0.15.11
+          ruff check .
+      - name: tests
+        run: sh scripts/test_all.sh

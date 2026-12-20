@@ -10,8 +10,4 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from musephone.common.ssh import (  # noqa: E402,F401
-    PI_DEFAULT_HOST,
-    PI_DEFAULT_USER,
-    ssh_base,
-)
+from musephone.common.ssh import ssh_base  # noqa: E402,F401

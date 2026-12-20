@@ -2,6 +2,7 @@
 import os
 import tempfile
 import unittest
+import wave
 from unittest import mock
 
 import helpers  # noqa: F401
@@ -146,6 +147,29 @@ class TestWriteSummaryRetry(unittest.TestCase):
             # 成功後の再呼び出しは何もしない
             report.write_summary(orch)
             self.assertEqual(orch.elog.closed, 2)
+
+
+class TestWriteWav(unittest.TestCase):
+    def test_default_rate_16000_and_bytes_roundtrip(self):
+        pcm = bytes(range(256)) * 4
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "out.wav")
+            report.write_wav(path, pcm)
+            with wave.open(path, "rb") as w:
+                self.assertEqual(w.getframerate(), 16000)
+                self.assertEqual(w.getnchannels(), 1)
+                self.assertEqual(w.getsampwidth(), 2)
+                self.assertEqual(w.readframes(w.getnframes()), pcm)
+
+    def test_custom_rate(self):
+        pcm = b"\x01\x02\x03\x04" * 8
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "out24k.wav")
+            report.write_wav(path, pcm, rate=24000)
+            with wave.open(path, "rb") as w:
+                self.assertEqual(w.getframerate(), 24000)
+                self.assertEqual(w.getnframes(), len(pcm) // 2)
+                self.assertEqual(w.readframes(w.getnframes()), pcm)
 
 
 if __name__ == "__main__":

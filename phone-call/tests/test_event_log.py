@@ -79,6 +79,23 @@ class TestEventLog(unittest.TestCase):
         self.assertNotIn("session_id", out)
         self.assertNotIn("sessionId", out)
 
+    def test_sanitize_secret_suffix_rules(self):
+        # H5: 完全一致→接尾辞。session/author/keycode は保持、*key は除去
+        data = {
+            "session": "20261221-000000",
+            "author": "alice",
+            "keycode": "KEYCODE_ENDCALL",
+            "session_id": "sid",
+            "sessionId": "sid2",
+            "api_key": "k1",
+            "access_key": "k2",
+        }
+        out = sanitize(data)
+        self.assertEqual(set(out), {"session", "author", "keycode"})
+        self.assertEqual(out["session"], "20261221-000000")
+        self.assertEqual(out["author"], "alice")
+        self.assertEqual(out["keycode"], "KEYCODE_ENDCALL")
+
     def test_sanitize_masks_mac_and_bluez_node_name(self):
         out = sanitize({
             "bluez": "bluez_output.3C_38_F4_16_85_69.1",
@@ -114,16 +131,20 @@ class TestEventLog(unittest.TestCase):
                 el.close()
 
     def test_emit_reopens_after_close(self):
+        # H3: close() は終端。close後の emit は no-op で再オープンしない
+        # (旧仕様の「emitで再オープン」から期待値を反転)。
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "ev.jsonl")
             el = EventLog(p, side="vm", session="s1")
             el.emit("a", {})
             el.close()
-            el.emit("b", {})  # 例外なし
-            el.close()
+            self.assertTrue(el._f.closed)
+            el.emit("b", {})  # 例外なし・書き込まれない
+            self.assertTrue(el._f.closed)  # 再オープンしない
+            el.close()  # 冪等
             with open(p) as f:
                 events = [json.loads(x)["event"] for x in f]
-            self.assertEqual(events, ["a", "b"])
+            self.assertEqual(events, ["a"])
 
 
 if __name__ == "__main__":

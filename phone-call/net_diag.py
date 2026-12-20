@@ -159,6 +159,19 @@ class PingTracker:
             self.sent += 1
             self._pending[sent_wall] = False
 
+    def discard_ping(self, sent_wall):
+        """送信に失敗したpingのpendingを除去し、送信数を戻す。
+
+        pong受信済みのキーは再送の記録を壊さないよう送信数を変えない。
+        未知のキーは無視 (冪等)。
+        """
+        with self._lock:
+            was_received = self._pending.pop(sent_wall, None)
+            if was_received is None:
+                return
+            if not was_received and self.sent > 0:
+                self.sent -= 1
+
     def note_pong(self, sent_wall, now_wall):
         with self._lock:
             if sent_wall not in self._pending:

@@ -160,6 +160,7 @@ def result_view(r):
 
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 10
 
     def log_message(self, *a):
         pass
@@ -211,6 +212,8 @@ class H(BaseHTTPRequestHandler):
             self._get()
         except (BrokenPipeError, ConnectionResetError):
             pass
+        except (TimeoutError, OSError):
+            self.close_connection = True
         except Exception:
             log_event("GET handler error:\n" + traceback.format_exc())
             try:
@@ -337,6 +340,8 @@ class H(BaseHTTPRequestHandler):
             self._post()
         except (BrokenPipeError, ConnectionResetError):
             pass
+        except (TimeoutError, OSError):
+            self.close_connection = True
         except Exception:
             log_event("POST handler error:\n" + traceback.format_exc())
             try:

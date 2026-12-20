@@ -10,7 +10,6 @@ import time
 import android_control
 
 CALL_STATE_IDLE = 0
-CALL_STATE_RINGING = 1
 CALL_STATE_OFFHOOK = 2
 
 

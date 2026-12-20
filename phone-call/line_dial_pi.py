@@ -20,10 +20,6 @@ import android_control
 adb = android_control.adb
 
 
-def dump_nodes():
-    return android_control.dump_nodes(adb_fn=adb)
-
-
 def tap(node):
     return android_control.tap_node(node, adb_fn=adb)
 
