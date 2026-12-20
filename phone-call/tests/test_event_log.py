@@ -2,8 +2,10 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 import helpers  # noqa: F401
+import event_log
 from event_log import EventLog, sanitize
 
 
@@ -60,6 +62,68 @@ class TestEventLog(unittest.TestCase):
             self.assertEqual(rec["session"], "s1")
             self.assertIn("ts", rec)
             self.assertIn("t_rel", rec)
+
+    def test_sanitize_allows_session_author_keycode(self):
+        # 部分一致で session/author/keycode を落とさない (R7-4-01)
+        data = {
+            "session": "20261221-000000",
+            "author": "alice",
+            "keycode": "KEYCODE_ENDCALL",
+            "session_id": "sid",
+            "sessionId": "sid2",
+        }
+        out = sanitize(data)
+        self.assertEqual(out["session"], "20261221-000000")
+        self.assertEqual(out["author"], "alice")
+        self.assertEqual(out["keycode"], "KEYCODE_ENDCALL")
+        self.assertNotIn("session_id", out)
+        self.assertNotIn("sessionId", out)
+
+    def test_sanitize_masks_mac_and_bluez_node_name(self):
+        out = sanitize({
+            "bluez": "bluez_output.3C_38_F4_16_85_69.1",
+            "mac": "AA:BB:CC:DD:EE:FF",
+        })
+        self.assertNotIn("3C_38_F4_16_85_69", out["bluez"])
+        self.assertNotIn("AA:BB:CC:DD:EE:FF", out["mac"])
+        self.assertIn("**:**:**:**:**:", out["bluez"])
+        self.assertTrue(out["bluez"].endswith("69.1"))
+        self.assertTrue(out["mac"].endswith("FF"))
+
+    def test_emit_continues_after_rotation_failure(self):
+        # 回転失敗 (os.replace例外) 後も emit が落ちず継続する (R7-4-06)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "ev.jsonl")
+            el = EventLog(p, side="vm", session="s1", max_bytes=10)
+            try:
+                el.emit("a", {"n": 1})
+                with mock.patch.object(event_log.os, "replace",
+                                       side_effect=OSError("replace ng")):
+                    el.emit("b", {"n": 2})
+                # 失敗中もファイルへ書ける (再オープン保証)
+                with open(p) as f:
+                    lines = f.read().strip().splitlines()
+                self.assertEqual(len(lines), 2)
+                el.emit("c", {"n": 3})  # 失敗解消後は通常回転
+                self.assertTrue(os.path.exists(p + ".1"))
+                with open(p) as f:
+                    tail = f.read().strip().splitlines()
+                self.assertEqual(len(tail), 1)
+                self.assertEqual(json.loads(tail[0])["event"], "c")
+            finally:
+                el.close()
+
+    def test_emit_reopens_after_close(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "ev.jsonl")
+            el = EventLog(p, side="vm", session="s1")
+            el.emit("a", {})
+            el.close()
+            el.emit("b", {})  # 例外なし
+            el.close()
+            with open(p) as f:
+                events = [json.loads(x)["event"] for x in f]
+            self.assertEqual(events, ["a", "b"])
 
 
 if __name__ == "__main__":

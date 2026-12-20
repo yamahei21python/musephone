@@ -55,6 +55,7 @@ from bt import (  # noqa: F401 (再エクスポート)
     ScoWatchdog, BtResetter, audio_action, has_sco_nodes,
     SCO_WATCHDOG_TIMEOUT_S,
     BTMON_KEYWORDS, filter_btmon_lines, prune_btmon_files, BtmonCapture,
+    mask_node_name, mask_bluez,
 )
 from android import (  # noqa: F401 (再エクスポート)
     VOLUME_UP_KEYEVENT, VOLUME_DOWN_KEYEVENT, SCO_VOLUME_TARGET_INDEX,
@@ -90,8 +91,9 @@ ELOG = None  # セッションごとに Bridge が設定する構造化ログ
 
 
 def log(*a):
-    msg = sanitize(time.strftime("%H:%M:%S") + " "
-                   + " ".join(str(x) for x in a))
+    raw = (time.strftime("%H:%M:%S") + " "
+           + " ".join(str(x) for x in a))
+    msg = sanitize(mask_bluez(raw))
     print(msg, flush=True)
     LOG.write(msg + "\n")
     if ELOG is not None:
@@ -136,6 +138,10 @@ class Bridge:
     def __init__(self, link, prebuffer_frames=PREBUFFER_FRAMES_DEFAULT, token=None,
                  raw_dir=None, capture_btmon=False):
         self._rec_restart_lock = threading.Lock()
+        self._play_lock = threading.Lock()
+        self._recv_thread = None
+        self._rec_thread = None
+        self._play_thread = None
         self.link = link
         self.prebuffer_frames = prebuffer_frames
         self.token = token or os.environ.get("MUSEPHONE_TOKEN") or None
@@ -249,7 +255,8 @@ class Bridge:
             return False
         if record:
             log("dial REJECTED (residual SCO nodes):", seen)
-            self.elog.emit("dial_rejected_residual_nodes", {"nodes": seen})
+            self.elog.emit("dial_rejected_residual_nodes",
+                           {"nodes": mask_bluez(seen)})
         self.link.send_ctrl({"event": "dial_rejected",
                              "reason": "residual_sco_nodes"})
         return True
@@ -304,11 +311,26 @@ class Bridge:
             # 多層防御: precheck後に残存ノードが現れていたら発信しない
             if self._reject_residual_nodes(record=True):
                 return
+            try:
+                r = subprocess.run(
+                    ["adb", "shell", "am", "start", "-a",
+                     "android.intent.action.CALL", "-d", f"tel:{number}"],
+                    capture_output=True, text=True, timeout=30)
+            except subprocess.TimeoutExpired as e:
+                log("dial timeout", e)
+                self._err("dial_timeout", e)
+                self.elog.emit("dial_failed", {"reason": "timeout"})
+                self.link.send_ctrl({"event": "dial_rejected",
+                                     "reason": "adb_timeout"})
+                return
+            except OSError as e:
+                log("dial error", e)
+                self._err("dial_error", e)
+                self.elog.emit("dial_failed", {"reason": "oserror"})
+                self.link.send_ctrl({"event": "dial_rejected",
+                                     "reason": "adb_error"})
+                return
             self._begin_dial()
-            r = subprocess.run(
-                ["adb", "shell", "am", "start", "-a",
-                 "android.intent.action.CALL", "-d", f"tel:{number}"],
-                capture_output=True, text=True, timeout=30)
             log("dial rc", r.returncode, r.stdout.strip()[:200],
                 r.stderr.strip()[:200])
             self.timing.mark("dial_sent", self.now())
@@ -377,17 +399,24 @@ class Bridge:
         cmd = ["pw-record", *PW_BASE_ARGS, "--latency", "40ms",
                "--target", source, "-"]
         log("start recorder:", " ".join(cmd))
-        self.rec_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                         stderr=subprocess.PIPE)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE)
+        self.rec_proc = proc
         self.rec_source = source
-        threading.Thread(target=self._rec_loop, args=(self.rec_proc,),
-                         daemon=True).start()
-        threading.Thread(target=self._err_loop, args=(self.rec_proc, "rec"),
+        t = threading.Thread(target=self._rec_loop, args=(proc,),
+                             daemon=True)
+        self._rec_thread = t
+        t.start()
+        threading.Thread(target=self._err_loop, args=(proc, "rec"),
                          daemon=True).start()
 
     def _err_loop(self, proc, tag):
-        for line in proc.stderr:
-            log(tag, "stderr:", line.decode("utf-8", "replace").rstrip()[:200])
+        try:
+            for line in proc.stderr:
+                log(tag, "stderr:",
+                    line.decode("utf-8", "replace").rstrip()[:200])
+        except Exception:
+            pass
 
     def _rec_loop(self, proc):
         # 100msバッチ送信: 小フレーム毎のSSH/TCPオーバーヘッドで
@@ -417,8 +446,35 @@ class Bridge:
                     except Exception as e:
                         log("send user audio error", e)
                         self._err("send_user_audio_error", e)
+                        self._on_recorder_send_failure(proc, e)
                         return
                     batch = []
+
+    def _on_recorder_send_failure(self, proc, err):
+        """send_batch失敗時: recorder状態をクリアし停止・VMへ通知する。"""
+        with self._rec_restart_lock:
+            if self.rec_proc is not proc:
+                return
+            source = self.rec_source
+            self.rec_proc = None
+            self.rec_source = None
+        self._terminate_proc(proc)
+        if source is None:
+            return
+        try:
+            self.elog.emit("recorder_failed",
+                           {"source": mask_bluez(source),
+                            "reason": "send_failed"})
+        except Exception as e:
+            log("emit recorder_failed error", e)
+            self._err("emit_recorder_failed_error", e)
+        try:
+            self.link.send_ctrl({"event": "recorder_failed",
+                                 "source": mask_bluez(source),
+                                 "reason": "send_failed"})
+        except Exception as e:
+            log("send recorder_failed error", e)
+            self._err("send_recorder_failed_error", e)
 
     def _on_recorder_eof(self, proc):
         """録音プロセスの予期しないEOFを通知し再起動を試みる。
@@ -434,13 +490,14 @@ class Bridge:
             if source is None:
                 return
             try:
-                self.elog.emit("recorder_eof", {"source": source})
+                self.elog.emit("recorder_eof",
+                               {"source": mask_bluez(source)})
             except Exception as e:
                 log("emit recorder_eof error", e)
                 self._err("emit_recorder_eof_error", e)
             try:
                 self.link.send_ctrl({"event": "recorder_eof",
-                                     "source": source})
+                                     "source": mask_bluez(source)})
             except Exception as e:
                 log("send recorder_eof error", e)
                 self._err("send_recorder_eof_error", e)
@@ -456,7 +513,8 @@ class Bridge:
                     if attempt + 1 < REC_RESTART_MAX:
                         time.sleep(REC_RESTART_BACKOFF_S)
                     continue
-                self.elog.emit("recorder_restarted", {"source": source})
+                self.elog.emit("recorder_restarted",
+                               {"source": mask_bluez(source)})
                 log("recorder restarted", source)
                 return
             # 再起動失敗確定: source を手放し、停止/失敗を通知
@@ -464,13 +522,14 @@ class Bridge:
                 self.rec_source = None
             try:
                 self.elog.emit("recorder_failed",
-                               {"source": source, "reason": "restart_failed"})
+                               {"source": mask_bluez(source),
+                                "reason": "restart_failed"})
             except Exception as e:
                 log("emit recorder_failed error", e)
                 self._err("emit_recorder_failed_error", e)
             try:
                 self.link.send_ctrl({"event": "recorder_failed",
-                                     "source": source,
+                                     "source": mask_bluez(source),
                                      "reason": "restart_failed"})
             except Exception as e:
                 log("send recorder_failed error", e)
@@ -480,12 +539,16 @@ class Bridge:
         cmd = ["pw-play", *PW_BASE_ARGS, "--latency", "100ms",
                "--target", sink, "-"]
         log("start player:", " ".join(cmd))
-        self.play_proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
-                                          stderr=subprocess.PIPE)
-        self.play_sink = sink
-        threading.Thread(target=self._play_loop, args=(self.play_proc,),
-                         daemon=True).start()
-        threading.Thread(target=self._err_loop, args=(self.play_proc, "play"),
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                                stderr=subprocess.PIPE)
+        with self._play_lock:
+            self.play_proc = proc
+            self.play_sink = sink
+        t = threading.Thread(target=self._play_loop, args=(proc,),
+                             daemon=True)
+        self._play_thread = t
+        t.start()
+        threading.Thread(target=self._err_loop, args=(proc, "play"),
                          daemon=True).start()
 
     def _play_loop(self, proc):
@@ -526,28 +589,62 @@ class Bridge:
             elif delay < -0.5:
                 next_t = time.monotonic()
 
+    def _terminate_proc(self, proc, timeout=2.0):
+        """音声プロセスを terminate→wait(timeout)→kill で止めパイプを閉じる。"""
+        if proc is None:
+            return
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=timeout)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=timeout)
+            except Exception:
+                pass
+        for name in ("stdin", "stderr"):
+            stream = getattr(proc, name, None)
+            if stream is None:
+                continue
+            try:
+                stream.close()
+            except Exception:
+                pass
+
     def _on_player_error(self, proc, err):
         """再生プロセス書き込み失敗を通知し、次回syncで再起動できるようクリア。
 
         recorder の _on_recorder_eof と同様に sink/proc を手放し
-        player_eof を elog と ctrl で通知する。
+        player_eof を elog と ctrl で通知する。失敗procは必ず止める。
         """
         log("player write error", err)
         self._err("player_write_error", err)
-        if self.stop or self.play_proc is not proc:
-            return
-        sink = self.play_sink
-        self.play_proc = None
-        self.play_sink = None
-        if sink is None:
+        with self._play_lock:
+            if self.stop or self.play_proc is not proc:
+                stale = True
+                sink = None
+            else:
+                stale = False
+                sink = self.play_sink
+                self.play_proc = None
+                self.play_sink = None
+        self._terminate_proc(proc)
+        if stale or sink is None:
             return
         try:
-            self.elog.emit("player_eof", {"sink": sink})
+            self.elog.emit("player_eof", {"sink": mask_bluez(sink)})
         except Exception as e:
             log("emit player_eof error", e)
             self._err("emit_player_eof_error", e)
         try:
-            self.link.send_ctrl({"event": "player_eof", "sink": sink})
+            self.link.send_ctrl({"event": "player_eof",
+                                 "sink": mask_bluez(sink)})
         except Exception as e:
             log("send player_eof error", e)
             self._err("send_player_eof_error", e)
@@ -560,14 +657,11 @@ class Bridge:
                 self.rec_proc = None
                 self.rec_source = None
         else:
-            proc = self.play_proc
-            self.play_proc = None
-            self.play_sink = None
-        if proc:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
+            with self._play_lock:
+                proc = self.play_proc
+                self.play_proc = None
+                self.play_sink = None
+        self._terminate_proc(proc)
 
     def _sync_one(self, kind, node, running, start_fn):
         """recorder/player の1系統をノード状態へ追随させる。"""
@@ -576,13 +670,15 @@ class Bridge:
         action = audio_action(self.dialed, node, running)
         if action in ("stop", "restart"):
             log(f"stop {label} (node gone/changed):", running, "->", node)
-            self.elog.emit(f"{label}_stopped", {key: running})
+            self.elog.emit(f"{label}_stopped",
+                           {key: mask_bluez(running)})
             self._stop_audio(kind)
         if action in ("start", "restart"):
             start_fn(node)
             self.timing.mark(f"{label}_started", self.now())
-            self.elog.emit(f"{label}_started", {key: node})
-            self.link.send_ctrl({"event": f"{label}_started", key: node})
+            self.elog.emit(f"{label}_started", {key: mask_bluez(node)})
+            self.link.send_ctrl({"event": f"{label}_started",
+                                 key: mask_bluez(node)})
 
     def _have_fresh_nodes(self, sink, source):
         """発信後にrecorder/playerがそのノードで稼働中か (プロセス生存も確認)。"""
@@ -650,7 +746,7 @@ class Bridge:
         同期せずAI音声を小さくするだけだったため外した。
         """
         def _go():
-            result = {"sink": sink,
+            result = {"sink": mask_bluez(sink),
                       "target_index": SCO_VOLUME_TARGET_INDEX}
             try:
                 # 高レベル操作は volume_control モジュールに集約
@@ -662,7 +758,7 @@ class Bridge:
                     send_keys=send_volume_keys)
                 result.update(ctl.set_target(
                     target=SCO_VOLUME_TARGET_INDEX))
-                result["sink"] = sink
+                result["sink"] = mask_bluez(sink)
             except Exception as e:
                 result["error"] = f"{type(e).__name__}: {e}"
                 self._err("volume_control_error", e)
@@ -703,12 +799,15 @@ class Bridge:
         self.nodes = bluez_nodes()
         sink, source, seen, _ = self.nodes
         log("initial bluez nodes:", seen)
-        self.link.send_ctrl({"event": "ready", "sink": sink, "source": source,
+        self.link.send_ctrl({"event": "ready",
+                             "sink": mask_bluez(sink),
+                             "source": mask_bluez(source),
                              "call_state": call_state()})
-        threading.Thread(target=self.link.recv_loop,
-                         args=(self.on_audio, self.on_ctrl,
-                               self.on_link_closed),
-                         daemon=True).start()
+        self._recv_thread = threading.Thread(
+            target=self.link.recv_loop,
+            args=(self.on_audio, self.on_ctrl, self.on_link_closed),
+            daemon=True)
+        self._recv_thread.start()
         threading.Thread(target=self._node_poller, daemon=True).start()
         threading.Thread(target=self._state_poller, daemon=True).start()
         threading.Thread(target=self._sampler_loop, daemon=True).start()
@@ -723,9 +822,16 @@ class Bridge:
                     log("bluez nodes:", seen)
                     if sink and source:
                         self.timing.mark("sco_nodes_first", self.now())
-                    self.elog.emit("bluez_nodes", {"nodes": seen, "sink": sink, "source": source})
-                    self.link.send_ctrl({"event": "nodes", "nodes": seen,
-                                         "sink": sink, "source": source})
+                    seen_out = mask_bluez(seen)
+                    sink_out = mask_bluez(sink)
+                    source_out = mask_bluez(source)
+                    self.elog.emit("bluez_nodes",
+                                   {"nodes": seen_out, "sink": sink_out,
+                                    "source": source_out})
+                    self.link.send_ctrl({"event": "nodes",
+                                         "nodes": seen_out,
+                                         "sink": sink_out,
+                                         "source": source_out})
                     last_seen = seen
                 self._sync_audio(sink, source)
                 state = self.state
@@ -755,9 +861,12 @@ class Bridge:
                 action = self.watchdog.update(time.monotonic(), have_fresh)
                 if action == "timeout":
                     log("SCO nodes timeout: hanging up, reporting")
-                    self.elog.emit("sco_watchdog_timeout_hangup", {"nodes": seen, "call_state": state, "stats": self.stats})
+                    seen_out = mask_bluez(seen)
+                    self.elog.emit("sco_watchdog_timeout_hangup",
+                                   {"nodes": seen_out,
+                                    "call_state": state, "stats": self.stats})
                     self.link.send_ctrl({"event": "sco_timeout",
-                                         "nodes": seen,
+                                         "nodes": seen_out,
                                          "call_state": state})
                     self.hangup()
                     break
@@ -765,7 +874,8 @@ class Bridge:
                     last_stats = time.monotonic()
                     self.elog.emit("audio_stats", {
                         "stats": self.stats, "call_state": state,
-                        "sink": sink, "source": source,
+                        "sink": mask_bluez(sink),
+                        "source": mask_bluez(source),
                         "rec_interval": self.rec_arrival.summary(),
                         "ai_arrival": self.ai_arrival.summary(),
                         "play_underruns": self.play_underruns,
@@ -775,7 +885,20 @@ class Bridge:
         finally:
             self._cleanup()
 
+    def _join_threads(self, timeout=1.0):
+        """recv/play/rec スレッドを短timeoutでjoinする。"""
+        cur = threading.current_thread()
+        for t in (self._recv_thread, self._play_thread, self._rec_thread):
+            if t is None or t is cur:
+                continue
+            try:
+                t.join(timeout=timeout)
+            except Exception:
+                pass
+
     def _cleanup(self):
+        global ELOG
+        self.stop = True
         self._poll_stop.set()
         try:
             self.elog.emit("service_states",
@@ -812,6 +935,7 @@ class Bridge:
             self._err("btmon_stop_error", e)
         self._stop_audio("rec")
         self._stop_audio("play")
+        self._join_threads()
         for c in (self.enc, self.dec):
             try:
                 c.close()
@@ -826,6 +950,12 @@ class Bridge:
             self.link.sock.close()
         except Exception:
             pass
+        if ELOG is self.elog:
+            ELOG = None
+        try:
+            self.elog.close()
+        except Exception:
+            pass
 
 
 def load_token():
@@ -834,8 +964,13 @@ def load_token():
         return token
     try:
         with open(TOKEN_FILE) as f:
+            st = os.fstat(f.fileno())
+            if st.st_mode & 0o077:
+                log("token file permissions too open (require 0600):",
+                    TOKEN_FILE)
+                return None
             return f.read().strip() or None
-    except OSError:
+    except (OSError, TypeError, ValueError):
         return None
 
 

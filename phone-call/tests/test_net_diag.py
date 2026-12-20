@@ -109,6 +109,42 @@ class TestPingTracker(unittest.TestCase):
     def test_zero_sent(self):
         self.assertIsNone(net_diag.PingTracker().summary())
 
+    def test_pending_prune(self):
+        p = net_diag.PingTracker(pending_max_age_s=60.0)
+        p.note_ping(0.0)
+        p.note_ping(100.0)   # 0.0 は古すぎるので prune
+        self.assertNotIn(0.0, p._pending)
+        self.assertIn(100.0, p._pending)
+        p.note_pong(0.0, 100.1)   # prune済みは無視
+        p.note_pong(100.0, 100.2)
+        s = p.summary()
+        self.assertEqual(s["sent"], 2)
+        self.assertEqual(s["received"], 1)
+
+    def test_thread_safe_ping_pong(self):
+        import threading
+        p = net_diag.PingTracker()
+        n = 50
+        threads = []
+        for i in range(n):
+            t = threading.Thread(target=p.note_ping, args=(float(i),))
+            threads.append(t)
+            t.start()
+        for t in threads:
+            t.join()
+        threads = []
+        for i in range(n):
+            t = threading.Thread(target=p.note_pong,
+                                 args=(float(i), float(i) + 0.01))
+            threads.append(t)
+            t.start()
+        for t in threads:
+            t.join()
+        s = p.summary()
+        self.assertEqual(s["sent"], n)
+        self.assertEqual(s["received"], n)
+        self.assertEqual(s["lost"], 0)
+
 
 class TestOrchestratorNetDiag(unittest.TestCase):
     def test_send_ping_and_pong(self):

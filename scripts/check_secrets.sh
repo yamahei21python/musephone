@@ -25,7 +25,7 @@ while IFS= read -r path; do
         .env.example|.env.sample|*.env.example|*.env.sample|*.pub)
             bad=0 ;;
         .env|.env.*|*.env|.netrc|id_rsa*|*.pem|*.key|\
-        .auth_token|.token|.gemini_key|state.json|search_state.json|\
+        .auth_token|.token|.gemini_key|state.json|state.json.lock|search_state.json|\
         *.log|*.jsonl|*.db*|*.wav|*.pcm|*.opus|\
         last_shot.png|step[0-9]*-*.png|fail-*.png|xperia-*.png)
             bad=1 ;;

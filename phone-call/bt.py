@@ -30,6 +30,35 @@ def _log(*a):
 # bluez_nodes() の戻り値 (sink, source, seen, card_id)
 BluezNodes = namedtuple("BluezNodes", "sink source seen card_id")
 
+_NODE_MAC_RE = re.compile(
+    r"(bluez_(?:input|output|card)\.)((?:[0-9A-Fa-f]{2}_){5}[0-9A-Fa-f]{2})")
+
+
+def mask_node_name(name):
+    """bluezノード名に含まれるMACを末尾2オクテットだけ残してマスクする。"""
+    if not isinstance(name, str):
+        return name
+
+    def _repl(m):
+        mac = m.group(2).replace("_", ":")
+        parts = mac.split(":")
+        masked = ":".join(["XX"] * (len(parts) - 2) + parts[-2:])
+        return m.group(1) + masked.replace(":", "_")
+    return _NODE_MAC_RE.sub(_repl, name)
+
+
+def mask_bluez(obj):
+    """log/elog/ctrl 出力用にbluezノード名のMACを再帰的にマスクする。"""
+    if isinstance(obj, str):
+        return mask_node_name(obj)
+    if isinstance(obj, tuple):
+        return tuple(mask_bluez(v) for v in obj)
+    if isinstance(obj, list):
+        return [mask_bluez(v) for v in obj]
+    if isinstance(obj, dict):
+        return {k: mask_bluez(v) for k, v in obj.items()}
+    return obj
+
 
 def bluez_nodes():
     """pw-dump から bluez の sink/source ノード名とcard idを返す。"""
@@ -547,12 +576,29 @@ class BtmonCapture:
                 ["sudo", "-n", "btmon", "-r", self.btsnoop_path],
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 text=True)
-            lines = filter_btmon_lines(proc.stdout)
-            proc.terminate()
             try:
-                proc.wait(timeout=10)
-            except Exception:
-                proc.kill()
+                lines = filter_btmon_lines(proc.stdout)
+            finally:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=10)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    try:
+                        proc.wait(timeout=10)
+                    except Exception:
+                        pass
+                try:
+                    if proc.stdout is not None:
+                        proc.stdout.close()
+                except Exception:
+                    pass
         except Exception as e:
             _log("btmon decode error", e)
             return 0

@@ -48,8 +48,10 @@ if (begin < 0 || end < 0 || end < begin) {
 const source = html.slice(html.indexOf("*/", begin) + 2, end);
 
 const exportsExpr =
-  "return { CallStateMachine, StreamPlayer, b64ToBytes, bytesToB64, f32ToI16 };";
-const { CallStateMachine, StreamPlayer, b64ToBytes, bytesToB64 } =
+  "return { CallStateMachine, StreamPlayer, b64ToBytes, bytesToB64, f32ToI16, " +
+  "PttSession, pttAcquire, pttRelease };";
+const { CallStateMachine, StreamPlayer, b64ToBytes, bytesToB64,
+        PttSession, pttAcquire, pttRelease } =
   new Function(source + "\n" + exportsExpr)();
 
 /* ---- helpers -------------------------------------------------------- */
@@ -260,6 +262,101 @@ console.log("base64");
   eq(round.length, 16, "byte length doubles the sample count");
   const view = new DataView(round.buffer, round.byteOffset, round.byteLength);
   eq(view.getInt16(0, true), 12345, "sample survives the round trip");
+}
+
+/* ---- PttSession (pointerdown/up race with fake getUserMedia) -------- */
+console.log("PttSession");
+
+{
+  // Fake getUserMedia whose promise the test resolves later.
+  function deferredGum() {
+    let resolve, reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    const tracks = [{ stopped: 0, stop() { this.stopped++; } }];
+    const stream = { getTracks() { return tracks; } };
+    return { gum: () => promise, resolve: () => resolve(stream), reject: (e) => reject(e),
+             stream, tracks };
+  }
+  function fakeAudio(closed) {
+    const node = { onaudioprocess: null, connect() {}, disconnect() {} };
+    const ctx = {
+      state: "running", destination: {},
+      createMediaStreamSource() { return { connect() {}, disconnect() {} }; },
+      createScriptProcessor() { return node; },
+      close() { this.state = "closed"; closed.push(this); },
+    };
+    return function () { return ctx; };
+  }
+  function makeSession(gumEntry, closed) {
+    return new PttSession((isLive) => pttAcquire(
+      gumEntry.gum, fakeAudio(closed), isLive, () => {}), pttRelease);
+  }
+
+  // Release while getUserMedia is still pending: the late stream is stopped.
+  {
+    const g = deferredGum();
+    const closed = [];
+    const s = makeSession(g, closed);
+    const p = s.press();
+    eq(s.active, true, "press marks the session active");
+    const res = s.finish();
+    eq(res, null, "finish while pending returns no resource");
+    eq(s.active, false, "finish clears active");
+    g.resolve();
+    const out = await p;
+    eq(out.ok, false, "stale press is not ok");
+    eq(out.stale, true, "stale press is reported stale");
+    eq(g.tracks[0].stopped, 1, "late mic track is stopped");
+    eq(closed.length, 0, "no AudioContext was created for the stale press");
+    eq(s.active, false, "session remains inactive");
+  }
+
+  // Normal press then finish: caller gets resource; release stops track+ctx.
+  {
+    const g = deferredGum();
+    const closed = [];
+    const s = makeSession(g, closed);
+    const p = s.press();
+    g.resolve();
+    const out = await p;
+    eq(out.ok, true, "press resolves ok");
+    eq(s.active, true, "active until finish");
+    const res = s.finish();
+    ok(res && res.stream === g.stream, "finish returns the acquired resource");
+    eq(s.active, false, "finish clears active");
+    pttRelease(res);
+    eq(g.tracks[0].stopped, 1, "release stops the mic track");
+    eq(closed.length, 1, "release closes the AudioContext");
+  }
+
+  // Denied getUserMedia: not stale, session inactive (no leak).
+  {
+    const g = deferredGum();
+    const closed = [];
+    const s = makeSession(g, closed);
+    const p = s.press();
+    g.reject(new Error("denied"));
+    const out = await p;
+    eq(out.ok, false, "denied press is not ok");
+    eq(out.stale, false, "denied press is not stale");
+    eq(s.active, false, "denied press clears active");
+  }
+
+  // A second press while recording is ignored.
+  {
+    const g = deferredGum();
+    const closed = [];
+    const s = makeSession(g, closed);
+    const p = s.press();
+    const again = await s.press();
+    eq(again.ok, false, "second press while active is rejected");
+    eq(again.stale, false, "rejected second press is not stale");
+    g.resolve();
+    await p;
+    const res = s.finish();
+    eq(res.stream, g.stream, "original press still owns the resource");
+    pttRelease(res);
+  }
 }
 
 /* ---- summary -------------------------------------------------------- */

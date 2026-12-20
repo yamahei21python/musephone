@@ -1,4 +1,6 @@
 import subprocess
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -193,6 +195,53 @@ class AdbTargetAutoReconnectTest(unittest.TestCase):
             ["adbpath", "connect", "SER"],
             ["adbpath", "-s", "SER", "get-state"],
         ])
+
+
+class AdbTargetSingleFlightReconnectTest(unittest.TestCase):
+    """R7-1-06: 2スレッド同時 DEVICE_DOWN でも reconnect は1回。"""
+
+    def test_concurrent_device_down_reconnects_once(self):
+        t = adb.AdbTarget("adbpath", "SER", retry_delay=0)
+        reconnects = []
+        lock = threading.Lock()
+
+        def reconnect():
+            time.sleep(0.1)
+            with lock:
+                reconnects.append(1)
+
+        t.reconnect = reconnect
+        calls = []
+        barrier = threading.Barrier(2)
+
+        def fake_run(cmd, **kw):
+            with lock:
+                calls.append(cmd)
+                n = len(calls)
+            if n <= 2:
+                return cp(rc=1, stderr="error: device offline\n")
+            return cp(stdout="ok\n")
+
+        results = []
+        errors = []
+
+        def worker():
+            try:
+                barrier.wait(2)
+                results.append(t.run("shell", "echo", "ok"))
+            except Exception as e:  # pragma: no cover
+                errors.append(e)
+
+        with mock.patch.object(adb.subprocess, "run", side_effect=fake_run):
+            threads = [threading.Thread(target=worker) for _ in range(2)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(5)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(reconnects), 1)
+        self.assertEqual([r.returncode for r in results], [0, 0])
+        self.assertEqual(len(calls), 4)
 
 
 class AdbTargetRetryDelayTest(unittest.TestCase):

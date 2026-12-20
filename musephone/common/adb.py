@@ -7,6 +7,7 @@ import html
 import os
 import re
 import subprocess
+import threading
 import time
 
 UI_XML_PATH = "/sdcard/ui.xml"
@@ -328,6 +329,8 @@ class AdbTarget:
         self.on_event = on_event
         self.connect_timeout = connect_timeout
         self.retry_delay = retry_delay
+        self._reconnect_lock = threading.Lock()
+        self._last_reconnect = None
 
     def _cmd(self, args, use_serial=True):
         cmd = [self.adb_path]
@@ -347,9 +350,18 @@ class AdbTarget:
             kw["text"] = True
         r = subprocess.run(cmd, **kw)
         if retry and r.returncode != 0 and DEVICE_DOWN.search(_stderr_str(r)):
-            if self.on_event:
-                self.on_event("auto_reconnect", during=args[0] if args else "")
-            self.reconnect()
+            with self._reconnect_lock:
+                now = time.monotonic()
+                interval = max(self.retry_delay or 0.0, 2.0)
+                recent = (
+                    self._last_reconnect is not None
+                    and now - self._last_reconnect < interval)
+                if not recent:
+                    if self.on_event:
+                        self.on_event(
+                            "auto_reconnect", during=args[0] if args else "")
+                    self.reconnect()
+                    self._last_reconnect = time.monotonic()
             if self.retry_delay:
                 time.sleep(self.retry_delay)
             r = subprocess.run(cmd, **kw)

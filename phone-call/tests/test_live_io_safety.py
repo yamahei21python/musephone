@@ -5,16 +5,21 @@
 - recv_json の分割受信/タイムアウト再開/複数フレーム同時到着
 - ping->pong のRLock再入、closeフレーム、送受信ロック直列化
 """
+import base64
 import json
+import os
 import socket
 import struct
 import threading
 import time
 import unittest
+from unittest import mock
 
 import helpers  # noqa: F401
 
-from gemini_live import RealLiveClient, build_setup_message
+from gemini_live import (CONNECT_RESPONSE_MAX, RealLiveClient,
+                         build_setup_message, parse_server_message)
+from ws_framing import (WS_MAX_FRAME_BYTES, encode_frame, try_take_frame)
 
 JOB = {"purpose": "在庫確認", "questions": ["120錠の在庫と値段"]}
 
@@ -317,6 +322,133 @@ class TestIoLockSerialization(unittest.TestCase):
         t.join(2)
         self.assertEqual(len(sent), 1)
         self.assertTrue(c.sock.sent)
+
+
+class RawSock:
+    def __init__(self, chunks=None):
+        self.chunks = list(chunks or [])
+        self.sent = b""
+        self.closed = False
+        self.timeout = None
+
+    def settimeout(self, t):
+        self.timeout = t
+
+    def gettimeout(self):
+        return self.timeout
+
+    def sendall(self, data):
+        self.sent += data
+
+    def recv(self, n):
+        if not self.chunks:
+            return b""
+        return self.chunks.pop(0)
+
+    def close(self):
+        self.closed = True
+
+
+class TestOpenTlsSafety(unittest.TestCase):
+    def _open_with_proxy(self, raw, wrap=None):
+        ctx = mock.Mock()
+        if wrap is None:
+            ctx.wrap_socket.return_value = "tls-sock"
+        else:
+            ctx.wrap_socket.side_effect = wrap
+        with mock.patch.dict(os.environ, {"https_proxy": "http://p:8080"}):
+            with mock.patch("gemini_live.socket.create_connection",
+                            return_value=raw) as cc, \
+                    mock.patch("gemini_live.ssl.create_default_context",
+                               return_value=ctx):
+                c = RealLiveClient(JOB)
+                res = c._open_tls(5)
+        return c, res, cc
+
+    def test_proxy_success_closes_raw_socket(self):
+        raw = RawSock([b"HTTP/1.1 200 OK\r\n\r\n"])
+        c, res, _cc = self._open_with_proxy(raw)
+        self.assertEqual(res, "tls-sock")
+        self.assertTrue(raw.closed)
+        self.assertEqual(c._buf, b"")
+
+    def test_proxy_non_200_closes_raw(self):
+        raw = RawSock([b"HTTP/1.1 502 Bad\r\n\r\n"])
+        with self.assertRaises(ConnectionError):
+            self._open_with_proxy(raw)
+        self.assertTrue(raw.closed)
+
+    def test_proxy_unexpected_remainder_closes_raw(self):
+        raw = RawSock([b"HTTP/1.1 200 OK\r\n\r\nextra"])
+        with self.assertRaises(ConnectionError):
+            self._open_with_proxy(raw)
+        self.assertTrue(raw.closed)
+
+    def test_proxy_oversize_response_rejected_and_closes_raw(self):
+        raw = RawSock([b"HTTP/1.1 200 OK\r\nX: " +
+                       b"a" * (CONNECT_RESPONSE_MAX + 1)])
+        with self.assertRaises(ConnectionError):
+            self._open_with_proxy(raw)
+        self.assertTrue(raw.closed)
+
+    def test_wrap_failure_closes_raw(self):
+        raw = RawSock([b"HTTP/1.1 200 OK\r\n\r\n"])
+
+        def boom(*a, **kw):
+            raise OSError("tls fail")
+
+        with self.assertRaises(OSError):
+            self._open_with_proxy(raw, wrap=boom)
+        self.assertTrue(raw.closed)
+
+
+class TestParseServerMessage(unittest.TestCase):
+    def test_multiple_inline_data_concatenated(self):
+        p1, p2 = b"\x01\x02", b"\x03\x04"
+        msg = {"serverContent": {
+            "modelTurn": {"parts": [
+                {"inlineData": {"data": base64.b64encode(p1).decode()}},
+                {"text": "ignored"},
+                {"inlineData": {"data": base64.b64encode(p2).decode()}},
+            ]},
+            "outputTranscription": {"text": "はい"},
+            "turnComplete": True}}
+        pcm, transcript, done = parse_server_message(msg)
+        self.assertEqual(pcm, p1 + p2)
+        self.assertEqual(transcript, ("outputTranscription", "はい"))
+        self.assertTrue(done)
+
+    def test_single_chunk_and_transcript_contract_unchanged(self):
+        p1 = b"\x05\x06"
+        msg = {"serverContent": {
+            "modelTurn": {"parts": [{"inlineData": {
+                "data": base64.b64encode(p1).decode()}}]},
+            "inputTranscription": {"text": "もしもし"}}}
+        pcm, transcript, done = parse_server_message(msg)
+        self.assertEqual(pcm, p1)
+        self.assertEqual(transcript, ("inputTranscription", "もしもし"))
+        self.assertFalse(done)
+        pcm_none, transcript_none, done_none = parse_server_message({})
+        self.assertIsNone(pcm_none)
+        self.assertIsNone(transcript_none)
+        self.assertFalse(done_none)
+
+
+class TestWsFrameLimit(unittest.TestCase):
+    def test_ext64_over_limit_raises_value_error(self):
+        hdr = bytes([0x81, 127]) + struct.pack(">Q",
+                                               WS_MAX_FRAME_BYTES + 1)
+        with self.assertRaises(ValueError):
+            try_take_frame(hdr)
+
+    def test_ext64_at_limit_is_waits_for_payload(self):
+        hdr = bytes([0x81, 127]) + struct.pack(">Q", WS_MAX_FRAME_BYTES)
+        self.assertIsNone(try_take_frame(hdr))
+
+    def test_encode_over_limit_raises_value_error(self):
+        with self.assertRaises(ValueError):
+            encode_frame(0x1, b"\x00" * (WS_MAX_FRAME_BYTES + 1),
+                         b"\x01\x02\x03\x04")
 
 
 if __name__ == "__main__":

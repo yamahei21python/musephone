@@ -6,6 +6,7 @@
 """
 import re
 import subprocess
+import threading
 
 from metrics import Distribution
 from observability import SeriesStats
@@ -139,37 +140,48 @@ class ByteRateTracker:
 class PingTracker:
     """ping送信/ pong受信から RTT と loss を集計する。"""
 
-    def __init__(self):
+    def __init__(self, pending_max_age_s=60.0):
         self.sent = 0
         self.received = 0
         self.rtt_ms = Distribution()
+        self.pending_max_age_s = pending_max_age_s
         self._pending = {}  # vm_send_wall -> 受信済みか
+        self._lock = threading.Lock()
+
+    def _prune_locked(self, now_wall):
+        cutoff = now_wall - self.pending_max_age_s
+        for key in [k for k in self._pending if k < cutoff]:
+            del self._pending[key]
 
     def note_ping(self, sent_wall):
-        self.sent += 1
-        self._pending[sent_wall] = False
+        with self._lock:
+            self._prune_locked(sent_wall)
+            self.sent += 1
+            self._pending[sent_wall] = False
 
     def note_pong(self, sent_wall, now_wall):
-        if sent_wall not in self._pending:
-            return
-        if self._pending[sent_wall]:
-            return  # 重複pong無視
-        self._pending[sent_wall] = True
-        self.received += 1
-        rtt = (now_wall - sent_wall) * 1000.0
-        self.rtt_ms.add(max(0.0, rtt))
+        with self._lock:
+            if sent_wall not in self._pending:
+                return
+            if self._pending[sent_wall]:
+                return  # 重複pong無視
+            self._pending[sent_wall] = True
+            self.received += 1
+            rtt = (now_wall - sent_wall) * 1000.0
+            self.rtt_ms.add(max(0.0, rtt))
 
     def summary(self):
-        if self.sent == 0:
-            return None
-        lost = self.sent - self.received
-        loss_pct = round(100.0 * lost / self.sent, 1)
-        if self.rtt_ms.vals:
-            d = self.rtt_ms.summary()
-            rtt = {"n": d["count"], "min": d["min"], "max": d["max"],
-                   "avg": d["mean"], "p50": d["p50"], "p95": d["p95"]}
-        else:
-            rtt = {"n": 0, "min": None, "max": None, "avg": None,
-                   "p50": None, "p95": None}
-        return {"sent": self.sent, "received": self.received,
-                "lost": lost, "loss_pct": loss_pct, "rtt_ms": rtt}
+        with self._lock:
+            if self.sent == 0:
+                return None
+            lost = self.sent - self.received
+            loss_pct = round(100.0 * lost / self.sent, 1)
+            if self.rtt_ms.vals:
+                d = self.rtt_ms.summary()
+                rtt = {"n": d["count"], "min": d["min"], "max": d["max"],
+                       "avg": d["mean"], "p50": d["p50"], "p95": d["p95"]}
+            else:
+                rtt = {"n": 0, "min": None, "max": None, "avg": None,
+                       "p50": None, "p95": None}
+            return {"sent": self.sent, "received": self.received,
+                    "lost": lost, "loss_pct": loss_pct, "rtt_ms": rtt}

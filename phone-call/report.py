@@ -76,10 +76,10 @@ def write_summary(orch):
     """計測サマリ (JSON+Markdown表) と比較用インデックスを書く。
 
     dry-run・早期失敗でも必ず残す (run()のfinallyから呼ぶ)。
+    成功後に _summary_written を立てる (失敗時は再試行可)。
     """
-    if orch._summary_written:
+    if getattr(orch, "_summary_written", False):
         return
-    orch._summary_written = True
     try:
         summary = build_summary(orch)
         stamp = orch.elog.session
@@ -95,8 +95,13 @@ def write_summary(orch):
             "durations_s": summary["timing"]["durations_s"]})
         print(f"[summary] {orch.save_prefix}-summary-{stamp}.md / "
               f"sessions-index.jsonl", flush=True)
+        orch._summary_written = True
     except Exception as e:
         print(f"[summary] write failed: {e}", flush=True)
+        try:
+            orch.elog.emit("summary_write_failed", {"error": str(e)})
+        except Exception:
+            pass
     finally:
         orch.elog.close()
 
@@ -132,7 +137,7 @@ def save(orch):
     write_wav(os.path.join(HERE, f"{orch.save_prefix}-ai.wav"),
               bytes(orch.ai_pcm))
     lines = [f"# {orch.title}", "",
-             f"- 宛先: 末尾{orch.number[-4:]}",
+             f"- 宛先: 末尾{orch.number[-4:] if orch.number else '不明'}",
              f"- offhook: {orch.offhook_at}",
              f"- 相手発話検出: {orch.answered_speech_at}",
              f"- AI初回音声: {orch.first_ai_at}",

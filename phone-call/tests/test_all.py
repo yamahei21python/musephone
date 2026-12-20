@@ -80,6 +80,24 @@ class TestTcpReceiverSafety(unittest.TestCase):
         self.assertFalse(rx.is_alive())
         self.assertEqual(rx.srv.fileno(), -1)
 
+    def test_bind_failure_closes_srv(self):
+        fake = mock.Mock()
+        fake.bind.side_effect = OSError("in use")
+        with mock.patch.object(audio_relay.socket, "socket",
+                               return_value=fake):
+            with self.assertRaises(OSError):
+                self._rx()
+        fake.close.assert_called_once()
+
+    def test_listen_failure_closes_srv(self):
+        fake = mock.Mock()
+        fake.listen.side_effect = OSError("listen failed")
+        with mock.patch.object(audio_relay.socket, "socket",
+                               return_value=fake):
+            with self.assertRaises(OSError):
+                self._rx()
+        fake.close.assert_called_once()
+
 
 class _FakeFn:
     def __init__(self, fn):

@@ -344,5 +344,126 @@ class InvalidPortTest(unittest.TestCase):
         conn.assert_not_called()
 
 
+class RedactProxyUrlTest(unittest.TestCase):
+    """R7-1-01: 例外メッセージに認証情報を含めない。"""
+
+    def test_redact_proxy_url_keeps_scheme_host_port_only(self):
+        self.assertEqual(
+            tunnel.redact_proxy_url(
+                "http://user:secret@127.0.0.1:3130/path?q=1"),
+            "http://127.0.0.1:3130")
+        self.assertEqual(
+            tunnel.redact_proxy_url("http://user:secret@proxy.local"),
+            "http://proxy.local")
+        self.assertEqual(tunnel.redact_proxy_url("http://:3130"),
+                         "<invalid proxy URL>")
+
+    def _assert_no_creds(self, msg):
+        self.assertNotIn("user", msg)
+        self.assertNotIn("secret", msg)
+        self.assertNotIn("topsecret", msg)
+
+    def test_invalid_port_messages_do_not_leak_credentials(self):
+        url = "http://user:secret@127.0.0.1:notaport"
+        with _set_proxy(url):
+            with self.assertRaises(RuntimeError) as cm:
+                tunnel.proxy_endpoint()
+        self.assertIn("127.0.0.1", str(cm.exception))
+        self._assert_no_creds(str(cm.exception))
+        with _set_proxy(url):
+            with self.assertRaises(RuntimeError) as cm:
+                tunnel.connect_direct("10.0.0.2", 19001)
+        self._assert_no_creds(str(cm.exception))
+        with _set_proxy("http://user:topsecret@127.0.0.1:notaport"):
+            with self.assertRaises(SystemExit) as cm:
+                tunnel.open_tunnel("10.0.0.2", 19001)
+        self._assert_no_creds(str(cm.exception))
+
+    def test_missing_host_messages_do_not_leak_credentials(self):
+        url = "http://user:secret@:3130"
+        with _set_proxy(url):
+            with self.assertRaises(RuntimeError) as cm:
+                tunnel.proxy_endpoint()
+        self._assert_no_creds(str(cm.exception))
+        with _set_proxy(url):
+            with self.assertRaises(RuntimeError) as cm:
+                tunnel.connect_direct("10.0.0.2", 19001)
+        self._assert_no_creds(str(cm.exception))
+
+
+class PostHandshakeCleanupTest(unittest.TestCase):
+    """R7-1-04: ハンドシェイク後のsettimeout/setsockopt失敗でclose。"""
+
+    def _run_opener(self, opener, fail_attr, proc):
+        fake = _FakeSock(
+            [b"HTTP/1.1 200 Connection established\r\n\r\n"])
+        def raiser(*a, **kw):
+            raise proc("post-handshake failure")
+        with _set_proxy("http://127.0.0.1:3130"):
+            with mock.patch.object(
+                    tunnel.socket, "create_connection", return_value=fake):
+                with mock.patch.object(fake, fail_attr, side_effect=raiser):
+                    with self.assertRaises(OSError) as cm:
+                        opener()
+        self.assertIsInstance(cm.exception, proc)
+        self.assertTrue(fake.closed)
+
+    def test_connect_direct_post_handshake_errors_close(self):
+        for attr in ("settimeout", "setsockopt"):
+            for exc in (OSError, TimeoutError):
+                with self.subTest(attr=attr, exc=exc.__name__):
+                    self._run_opener(
+                        lambda: tunnel.connect_direct("10.0.0.2", 19001),
+                        attr, exc)
+
+    def test_open_tunnel_post_handshake_errors_close(self):
+        for attr in ("settimeout", "setsockopt"):
+            for exc in (OSError, TimeoutError):
+                with self.subTest(attr=attr, exc=exc.__name__):
+                    self._run_opener(
+                        lambda: tunnel.open_tunnel(
+                            "10.0.0.2", 19001, keepalive=False, nodelay=True),
+                        attr, exc)
+
+
+class HeaderSizeLimitTest(unittest.TestCase):
+    """R7-1-05: CONNECT応答ヘッダ 64KB 上限超過で close + ConnectionError。"""
+
+    def test_connect_direct_oversized_headers_close_and_raise(self):
+        fake = _FakeSock([b"X" * (tunnel.MAX_HEADER_BYTES + 1)])
+        with _set_proxy("http://127.0.0.1:3130"):
+            with mock.patch.object(
+                    tunnel.socket, "create_connection", return_value=fake):
+                with self.assertRaises(ConnectionError) as cm:
+                    tunnel.connect_direct("10.0.0.2", 19001)
+        self.assertIn("exceed", str(cm.exception))
+        self.assertTrue(fake.closed)
+
+    def test_open_tunnel_oversized_headers_close_and_raise(self):
+        fake = _FakeSock([b"X" * (tunnel.MAX_HEADER_BYTES + 1)])
+        with _set_proxy("http://127.0.0.1:3130"):
+            with mock.patch.object(
+                    tunnel.socket, "create_connection", return_value=fake):
+                with self.assertRaises(ConnectionError) as cm:
+                    tunnel.open_tunnel(
+                        "10.0.0.2", 19001, keepalive=False)
+        self.assertIn("exceed", str(cm.exception))
+        self.assertTrue(fake.closed)
+
+    def test_headers_just_under_limit_accepted(self):
+        prefix = b"HTTP/1.1 200 Connection established\r\nX-Pad: "
+        suffix = b"\r\n\r\n"
+        pad_len = tunnel.MAX_HEADER_BYTES - len(prefix) - len(suffix)
+        response = prefix + b"a" * pad_len + suffix
+        self.assertEqual(len(response), tunnel.MAX_HEADER_BYTES)
+        fake = _FakeSock([response])
+        with _set_proxy("http://127.0.0.1:3130"):
+            with mock.patch.object(
+                    tunnel.socket, "create_connection", return_value=fake):
+                sock = tunnel.connect_direct("10.0.0.2", 19001)
+        self.assertIs(sock, fake)
+        self.assertFalse(fake.closed)
+
+
 if __name__ == "__main__":
     unittest.main()

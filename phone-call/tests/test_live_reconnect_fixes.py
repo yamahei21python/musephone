@@ -1,4 +1,5 @@
 """Live再接続の競合/状態持越しバグ (A1〜A4) 修正の回帰テスト。実ネットワークなし。"""
+import json
 import threading
 import time
 import unittest
@@ -380,6 +381,359 @@ class TestReconnectPublishAfterFlush(unittest.TestCase):
         finally:
             orch.call_ended.set()
             orch.elog.close()
+
+
+class TestDisconnectExpectClient(unittest.TestCase):
+    def test_old_client_disconnect_after_goaway_swap_ignored(self):
+        orch = test_call.Orchestrator(
+            dial=False, save_prefix="test-live-fix-r72-01")
+        try:
+            orch.live_job = JOB
+            orch.dial_requested = True
+            orch.gate_released = True
+            old = FakeLive(JOB, resumption_handle="handle-old")
+            orch.live = old
+            created = []
+            flag_seen = []
+
+            def factory(job, resumption_handle=None):
+                c = FakeLive(job, resumption_handle)
+                created.append(c)
+                return c
+
+            orig_start = orch._start_live_recv
+
+            def spy_start(client):
+                flag_seen.append(orch._goaway_reconnecting)
+                orig_start(client)
+
+            orch._start_live_recv = spy_start
+            with mock.patch.object(test_call, "RealLiveClient", factory):
+                orch._on_goaway({"timeLeft": "5s"})
+                self.assertTrue(wait_until(
+                    lambda: len(created) == 1
+                    and orch.live is created[0]
+                    and not orch._goaway_reconnecting))
+            self.assertEqual(flag_seen, [True])
+            new = created[0]
+            reconnects_before = orch.live_reconnects
+            disc_before = len(orch.live_disconnects)
+            orch._on_live_disconnect(
+                "recv_error: old died", None, expect_client=old)
+            self.assertIs(orch.live, new)
+            self.assertFalse(new.closed)
+            self.assertEqual(orch.live_reconnects, reconnects_before)
+            self.assertEqual(len(orch.live_disconnects), disc_before)
+            self.assertFalse(orch.live_reconnecting)
+        finally:
+            orch.call_ended.set()
+            orch.elog.close()
+
+
+class TestReconnectEndingAndError(unittest.TestCase):
+    def test_call_ended_during_connect_closes_without_publish(self):
+        orch = test_call.Orchestrator(
+            dial=False, save_prefix="test-live-fix-r72-02a")
+        try:
+            orch.live_job = JOB
+            orch.dial_requested = True
+            orch.gate_released = True
+            old = FakeLive(JOB, resumption_handle="handle-e2")
+            orch.live = old
+            gate = threading.Event()
+            created = []
+
+            class SlowLive(FakeLive):
+                def connect(self, timeout=20):
+                    gate.wait(2)
+                    return {"setupComplete": {}}
+
+            def factory(job, resumption_handle=None):
+                c = SlowLive(job, resumption_handle)
+                created.append(c)
+                return c
+
+            with mock.patch.object(test_call, "RealLiveClient", factory):
+                orch._on_live_disconnect("recv_error: x", None)
+                self.assertTrue(wait_until(lambda: bool(created)))
+                orch.call_ended.set()
+                gate.set()
+                self.assertTrue(wait_until(
+                    lambda: not orch.live_reconnecting))
+            self.assertIsNone(orch.live)
+            self.assertTrue(created[0].closed)
+            self.assertEqual(orch.live_reconnects, 1)
+        finally:
+            orch.call_ended.set()
+            orch.elog.close()
+
+    def test_reconnect_exception_calls_live_lost(self):
+        orch = test_call.Orchestrator(
+            dial=False, save_prefix="test-live-fix-r72-02b")
+        try:
+            orch.live_job = JOB
+            orch.dial_requested = True
+            orch.live = FakeLive(JOB, resumption_handle="handle-e3")
+            hangups = []
+            orch.send_hangup = lambda: hangups.append(True)
+            with mock.patch.object(orch, "_reconnect_open_client",
+                                   side_effect=RuntimeError("boom")):
+                orch._on_live_disconnect("recv_error: x", None)
+                self.assertTrue(wait_until(
+                    lambda: orch.call_ended.is_set()))
+                self.assertTrue(wait_until(
+                    lambda: not orch.live_reconnecting))
+            self.assertEqual(hangups, [True])
+            self.assertTrue(
+                (orch.failure_reason or "").startswith("live_lost:"))
+            kinds = [k for _t, k, _d in orch.events]
+            self.assertIn("live_reconnect_error", kinds)
+        finally:
+            orch.call_ended.set()
+            orch.elog.close()
+
+
+class TestReconnectGeneration(unittest.TestCase):
+    def test_stale_generation_does_not_clear_reconnecting(self):
+        orch = test_call.Orchestrator(
+            dial=False, save_prefix="test-live-fix-r72-03")
+        try:
+            orch.live_job = JOB
+            orch.dial_requested = True
+            orch._live_reconnect_gen = 2
+            orch.live_reconnecting = True
+            orch._live_reconnect("handle-g", gen=1)
+            self.assertTrue(orch.live_reconnecting)
+            orch._clear_live_reconnecting(1)
+            self.assertTrue(orch.live_reconnecting)
+            orch._clear_live_reconnecting(2)
+            self.assertFalse(orch.live_reconnecting)
+        finally:
+            orch.call_ended.set()
+            orch.elog.close()
+
+
+class TestAiOutSerialization(unittest.TestCase):
+    def test_play_ai_pcm_serializes_across_threads(self):
+        orch = test_call.Orchestrator(
+            dial=False, save_prefix="test-live-fix-r72-04")
+        try:
+            active = [0]
+            max_active = [0]
+            lock = threading.Lock()
+
+            def fake_locked(pcm):
+                with lock:
+                    active[0] += 1
+                    max_active[0] = max(max_active[0], active[0])
+                time.sleep(0.03)
+                with lock:
+                    active[0] -= 1
+                return True
+
+            orch._play_ai_pcm_locked = fake_locked
+            threads = [threading.Thread(target=orch._play_ai_pcm,
+                                        args=(b"\x00\x00" * 320,))
+                       for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(2)
+            self.assertEqual(max_active[0], 1)
+
+            # RLockなので同一スレッド再入でも呼べる
+            with orch._narration_lock:
+                self.assertTrue(orch._play_ai_pcm(b"\x00\x00"))
+        finally:
+            orch.call_ended.set()
+            orch.elog.close()
+
+    def test_narration_filter_concurrent_operations(self):
+        f = NarrationFilter()
+        errors = []
+
+        def worker():
+            try:
+                for i in range(100):
+                    f.feed_audio(b"\x00" * 640, i * 0.01)
+                    f.feed_transcript("もしもし", i * 0.01 + 0.005)
+                    f.update(i * 0.01 + 0.01)
+                    f.turn_complete(i * 0.01 + 0.02)
+                    f.stats()
+            except Exception as e:
+                errors.append(e)
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(3)
+        self.assertEqual(errors, [])
+
+
+class TestPiCallbackIsolation(unittest.TestCase):
+    def test_decode_error_skips_one_frame_and_logs(self):
+        orch = test_call.Orchestrator(
+            dial=False, save_prefix="test-live-fix-r72-06a")
+        try:
+            def decode(payload):
+                if payload == b"bad":
+                    raise RuntimeError("decode boom")
+                return b"\x00\x00" * 320
+
+            orch.dec.decode = decode
+            orch.input_proc.gate_released = True
+            orch._on_pi_audio(b"bad")
+            self.assertEqual(orch.user_frames, 0)
+            kinds = [k for _t, k, _d in orch.events]
+            self.assertIn("pi_decode_error", kinds)
+            orch._on_pi_audio(b"good")
+            self.assertEqual(orch.user_frames, 1)
+        finally:
+            orch.call_ended.set()
+            orch.elog.close()
+
+    def test_pi_recv_loop_isolates_callback_exceptions(self):
+        orch = test_call.Orchestrator(
+            dial=False, save_prefix="test-live-fix-r72-06b")
+        try:
+            calls = []
+
+            def fake_recv(on_audio, on_ctrl, on_close):
+                calls.append("audio")
+                on_audio(b"payload")
+                calls.append("ctrl")
+                on_ctrl({"event": "x"})
+                calls.append("close")
+                on_close()
+
+            def boom(*a, **kw):
+                raise RuntimeError("callback boom")
+
+            orch.channel.recv_loop = fake_recv
+            orch._on_pi_audio = boom
+            orch.on_ctrl = boom
+            orch.pi_recv_loop()
+            self.assertEqual(calls, ["audio", "ctrl", "close"])
+            self.assertTrue(orch.call_ended.is_set())
+            kinds = [k for _t, k, _d in orch.events]
+            self.assertIn("pi_audio_callback_error", kinds)
+            self.assertIn("pi_ctrl_callback_error", kinds)
+        finally:
+            orch.call_ended.set()
+            orch.elog.close()
+
+    def test_pong_missing_or_bad_keys_ignored(self):
+        orch = test_call.Orchestrator(
+            dial=False, save_prefix="test-live-fix-r72-06c")
+        try:
+            orch.on_ctrl({"event": "pong", "vm_send_wall": 1.0})
+            self.assertIsNone(orch.clock_sync)
+            orch.on_ctrl({"event": "pong", "vm_send_wall": "x",
+                          "pi_recv_wall": 1.0, "pi_send_wall": 2.0})
+            self.assertIsNone(orch.clock_sync)
+            kinds = [k for _t, k, _d in orch.events]
+            self.assertIn("pong_invalid", kinds)
+        finally:
+            orch.call_ended.set()
+            orch.elog.close()
+
+
+class TestBluezMaskInCall(unittest.TestCase):
+    def test_on_ctrl_log_and_elog_mask_bluez_mac(self):
+        orch = test_call.Orchestrator(
+            dial=False, save_prefix="test-live-fix-r72-07")
+        raw_mac = "3C_38_F4_16_85_69"
+        masked_tail = "85_69"
+        sink = f"bluez_output.{raw_mac}.1"
+        source = f"bluez_input.{raw_mac}.0"
+        try:
+            orch.on_ctrl({
+                "event": "nodes", "sink": sink, "source": source,
+                "nodes": [(sink, "Audio/Sink", ""),
+                          (source, "Audio/Source", "")]})
+            orch.on_ctrl({
+                "event": "precheck_result", "ok": True,
+                "bt_reset": {"sink": sink, "source": source},
+                "nodes": [sink]})
+            blob = json.dumps(orch.events, ensure_ascii=False)
+            self.assertNotIn(raw_mac, blob)
+            self.assertIn(masked_tail, blob)
+            self.assertNotIn(raw_mac, str(orch.precheck))
+            self.assertNotIn(raw_mac, str(orch.bt_reset_info))
+            with open(orch.elog.path) as f:
+                lines = [ln for ln in f
+                         if orch.elog.session in ln]
+            self.assertTrue(lines)
+            elog_blob = "".join(lines)
+            self.assertNotIn(raw_mac, elog_blob)
+            self.assertIn(masked_tail, elog_blob)
+            sent = []
+            orch.channel.send_ctrl = lambda obj: sent.append(obj)
+            orch.send_ctrl({"cmd": "test", "node": sink})
+            self.assertEqual(len(sent), 1)
+            self.assertNotIn(raw_mac, json.dumps(sent))
+            self.assertIn(masked_tail, json.dumps(sent))
+        finally:
+            orch.call_ended.set()
+            orch.elog.close()
+
+
+class TestRunFinallyCleanup(unittest.TestCase):
+    def test_run_finally_order_and_idempotent_close(self):
+        orch = test_call.Orchestrator(
+            dial=False, save_prefix="test-live-fix-r72-08")
+        events = []
+
+        class FakeConn:
+            def __init__(self, name):
+                self.name = name
+                self.closes = 0
+
+            def close(self):
+                self.closes += 1
+                events.append(("close", self.name,
+                               orch.call_ended.is_set()))
+
+        conn = FakeConn("conn")
+        sock = FakeConn("sock")
+        orig_elog_close = orch.elog.close
+        try:
+            orch.conn = conn
+            orch.channel.sock = sock
+            orch._run = lambda: 0
+            orch.write_summary = lambda: events.append(
+                ("summary", orch.call_ended.is_set()))
+
+            def fake_elog_close():
+                events.append(("elog_close", True))
+                return orig_elog_close()
+
+            with mock.patch.object(orch.elog, "close",
+                                   side_effect=fake_elog_close):
+                rc = orch.run()
+            self.assertEqual(rc, 0)
+            self.assertEqual(conn.closes, 1)
+            self.assertEqual(sock.closes, 1)
+            close_events = [e for e in events if e[0] == "close"]
+            self.assertTrue(all(e[2] for e in close_events))
+            summary_idx = events.index(("summary", True))
+            self.assertGreater(summary_idx, max(
+                i for i, e in enumerate(events) if e[0] == "close"))
+            elog_idx = next(i for i, e in enumerate(events)
+                            if e[0] == "elog_close")
+            self.assertGreater(elog_idx, summary_idx)
+            self.assertIsNone(orch.conn)
+            self.assertIsNone(orch.channel.sock)
+            orch._close_conn_idempotent()
+            self.assertEqual(conn.closes, 1)
+            self.assertEqual(sock.closes, 1)
+        finally:
+            orch.call_ended.set()
+            try:
+                orig_elog_close()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

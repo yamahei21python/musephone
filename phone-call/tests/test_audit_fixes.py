@@ -1,5 +1,6 @@
 """2026-12-20監査の要修正対応テスト (ネットワーク・実発信なし)。"""
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -8,6 +9,7 @@ import unittest
 from unittest import mock
 
 from helpers import FakeLink, make_bridge
+import bt
 import gemini_live
 import pi_bridge
 import store_call
@@ -257,6 +259,161 @@ class TestStoreEntry(unittest.TestCase):
         args = argparse.Namespace(number="+81300000000", purpose="x",
                                   question=["y"])
         self.assertEqual(store_call.cmd_enqueue(q, args), 2)
+
+
+class TestDialFailure(unittest.TestCase):
+    def _dial(self, side_effect):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        b = make_bridge(tmp.name)
+        self.addCleanup(b.user_raw.close)
+        self.addCleanup(b.ai_raw.close)
+        self.addCleanup(b.elog.close)
+        b.on_ctrl({"cmd": "auth", "token": "secret-token"})
+        with mock.patch.object(pi_bridge.subprocess, "run",
+                               side_effect=side_effect):
+            b.on_ctrl({"cmd": "dial", "number": "0300000000",
+                       "approved": True})
+        return b
+
+    def test_dial_timeout_sends_failure_ctrl(self):
+        b = self._dial(subprocess.TimeoutExpired("adb", 30))
+        self.assertFalse(b.dialed)
+        self.assertIsNone(b.watchdog.dial_at)
+        self.assertIn({"event": "dial_rejected", "reason": "adb_timeout"},
+                      b.link.ctrl)
+        self.assertNotIn("dial_received", b.timing.marks)
+        events = [e["event"] for e in _read_events(b)]
+        self.assertIn("dial_failed", events)
+
+    def test_dial_oserror_sends_failure_ctrl(self):
+        b = self._dial(OSError("no adb"))
+        self.assertFalse(b.dialed)
+        self.assertIsNone(b.watchdog.dial_at)
+        self.assertIn({"event": "dial_rejected", "reason": "adb_error"},
+                      b.link.ctrl)
+        self.assertNotIn("dial_received", b.timing.marks)
+        events = [e["event"] for e in _read_events(b)]
+        self.assertIn("dial_failed", events)
+
+
+class TestLoadTokenPermissions(unittest.TestCase):
+    def _write(self, mode):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "token")
+        with open(path, "w") as f:
+            f.write("secret-token")
+        os.chmod(path, mode)
+        return path
+
+    def test_open_permissions_fails_closed(self):
+        path = self._write(0o644)
+        with mock.patch.object(pi_bridge, "TOKEN_FILE", path), \
+                mock.patch.dict(os.environ, {}, clear=False), \
+                mock.patch.object(pi_bridge, "log") as log:
+            os.environ.pop("MUSEPHONE_TOKEN", None)
+            self.assertIsNone(pi_bridge.load_token())
+            log.assert_called()
+
+    def test_0600_token_loaded(self):
+        path = self._write(0o600)
+        with mock.patch.object(pi_bridge, "TOKEN_FILE", path), \
+                mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MUSEPHONE_TOKEN", None)
+            self.assertEqual(pi_bridge.load_token(), "secret-token")
+
+    def test_env_token_bypasses_file(self):
+        with mock.patch.object(pi_bridge, "TOKEN_FILE", "/nonexistent"), \
+                mock.patch.dict(os.environ, {"MUSEPHONE_TOKEN": "envtok"}):
+            self.assertEqual(pi_bridge.load_token(), "envtok")
+
+
+class TestBluezMacMasking(unittest.TestCase):
+    RAW = "3C_38_F4_16_85_69"
+    SINK = "bluez_output.3C_38_F4_16_85_69.1"
+    SOURCE = "bluez_input.3C_38_F4_16_85_69.0"
+
+    def test_mask_node_name(self):
+        self.assertEqual(bt.mask_node_name(self.SINK),
+                         "bluez_output.XX_XX_XX_XX_85_69.1")
+        self.assertEqual(bt.mask_node_name(self.SOURCE),
+                         "bluez_input.XX_XX_XX_XX_85_69.0")
+        self.assertEqual(bt.mask_node_name("bluez_input.X.0"),
+                         "bluez_input.X.0")
+        self.assertIsNone(bt.mask_node_name(None))
+
+    def test_bridge_ctrl_elog_mask_mac(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        b = make_bridge(tmp.name)
+        self.addCleanup(b.user_raw.close)
+        self.addCleanup(b.ai_raw.close)
+        self.addCleanup(b.elog.close)
+        seen = [(self.SINK, "Audio/Sink", "audio-gateway"),
+                (self.SOURCE, "Audio/Source", "audio-gateway")]
+        b.nodes = pi_bridge.BluezNodes(self.SINK, self.SOURCE, seen, None)
+        b.dialed = True
+        b._reject_residual_nodes(record=True)
+        b._sync_one("play", self.SINK, None, lambda node: None)
+        b._sync_one("rec", self.SOURCE, None, lambda node: None)
+        ctrl_dump = json.dumps(b.link.ctrl, ensure_ascii=False)
+        self.assertNotIn(self.RAW, ctrl_dump)
+        self.assertIn("XX_XX_XX_XX_85_69", ctrl_dump)
+        with open(b.elog.path, encoding="utf-8") as f:
+            elog_dump = f.read()
+        self.assertNotIn(self.RAW, elog_dump)
+        self.assertIn("XX_XX_XX_XX_85_69", elog_dump)
+
+
+class TestCleanup(unittest.TestCase):
+    def test_cleanup_sets_stop_joins_then_closes_and_elog(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        b = make_bridge(tmp.name)
+        order = []
+
+        class FakeThread:
+            def __init__(self, name):
+                self.name = name
+                self.timeouts = []
+
+            def join(self, timeout=None):
+                self.timeouts.append(timeout)
+                order.append(("join", self.name))
+        b._recv_thread = FakeThread("recv")
+        b._play_thread = FakeThread("play")
+        b._rec_thread = FakeThread("rec")
+        b.enc = mock.Mock()
+        b.enc.close.side_effect = lambda: order.append(("close", "enc"))
+        b.dec = mock.Mock()
+        b.dec.close.side_effect = lambda: order.append(("close", "dec"))
+        b.link.sock = mock.Mock()
+        with mock.patch.object(pi_bridge, "go_home"), \
+                mock.patch.object(pi_bridge.time, "sleep"), \
+                mock.patch.object(b, "ensure_hangup"), \
+                mock.patch.object(b, "_call_end_snapshot_async"):
+            b._cleanup()
+        self.assertTrue(b.stop)
+        for t in (b._recv_thread, b._play_thread, b._rec_thread):
+            self.assertEqual(len(t.timeouts), 1)
+            self.assertLessEqual(t.timeouts[0], 2.0)
+        join_idx = [i for i, x in enumerate(order) if x[0] == "join"]
+        close_idx = [i for i, x in enumerate(order) if x == ("close", "enc")]
+        self.assertTrue(join_idx and close_idx)
+        self.assertLess(max(join_idx), close_idx[0])
+        self.assertTrue(b.elog._f.closed)
+        self.assertIsNone(pi_bridge.ELOG)
+
+
+def _read_events(b):
+    out = []
+    with open(b.elog.path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                out.append(json.loads(line))
+    return out
 
 
 if __name__ == "__main__":

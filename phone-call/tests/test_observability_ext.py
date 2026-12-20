@@ -90,6 +90,16 @@ class TestPiiMasking(unittest.TestCase):
         self.assertIn("***5678", entry)
         self.assertIn("**:**:**:**:**:", entry)
 
+    def test_mask_text_separated_international_phone_and_uuid(self):
+        uuid = "d3a87137-5e45-436b-9952-316587e3c8d8"
+        for raw in ("090-1234-5678", "090 1234 5678", "+81 90-1234-5678",
+                    "+819012345678", "03-1234-5678"):
+            out = observability._mask_text(f"tel {raw} end")
+            self.assertEqual(out, "tel ***5678 end", raw)
+        out = observability._mask_text(f"handle {uuid} end")
+        self.assertNotIn("d3a87137", out)
+        self.assertIn("***c8d8", out)
+
     def test_summary_masks_raw_snapshot_lines(self):
         s = observability.SystemSampler()
         s.android_snapshots.append(

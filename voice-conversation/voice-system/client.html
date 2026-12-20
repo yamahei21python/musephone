@@ -366,6 +366,88 @@ class StreamPlayer {
     }
   }
 }
+
+/* Guarded press-to-talk session.
+ *
+ * pointerdown and pointerup are asynchronous handlers: getUserMedia can
+ * resolve after the button was already released. Each press owns a
+ * generation token; an acquire that finishes for a stale generation is
+ * released immediately instead of leaking a mic stream / AudioContext.
+ */
+class PttSession {
+  constructor(acquire, release) {
+    this.gen = 0;
+    this.recording = false;
+    this._acquire = acquire;
+    this._release = release;
+    this._resource = null;
+  }
+  get active() { return this.recording; }
+  async press() {
+    if (this.recording) return { ok: false, stale: false };
+    const gen = ++this.gen;
+    this.recording = true;
+    const isLive = () => gen === this.gen && this.recording;
+    let res = null;
+    try {
+      res = await this._acquire(isLive);
+    } catch (e) {
+      res = null;
+    }
+    if (res && !isLive()) {
+      try { this._release(res); } catch (e) {}
+      res = null;
+    }
+    if (!res) {
+      if (gen !== this.gen) return { ok: false, stale: true };
+      this.recording = false;
+      return { ok: false, stale: false };
+    }
+    this._resource = res;
+    return { ok: true, stale: false };
+  }
+  finish() {
+    if (!this.recording) return null;
+    this.recording = false;
+    this.gen++;
+    const res = this._resource;
+    this._resource = null;
+    return res;
+  }
+}
+
+function pttAcquire(gum, AudioCtor, isLive, pushChunk) {
+  return (async () => {
+    const stream = await gum({ audio: {
+      echoCancellation: true, noiseSuppression: false, autoGainControl: true } });
+    if (!isLive()) {
+      try { stream.getTracks().forEach((t) => t.stop()); } catch (e) {}
+      return null;
+    }
+    const ctx = new AudioCtor({ sampleRate: 16000 });
+    if (!isLive()) {
+      try { ctx.close(); } catch (e) {}
+      try { stream.getTracks().forEach((t) => t.stop()); } catch (e) {}
+      return null;
+    }
+    const src = ctx.createMediaStreamSource(stream);
+    const node = ctx.createScriptProcessor(4096, 1, 1);
+    node.onaudioprocess = (e) => {
+      if (isLive()) pushChunk(new Float32Array(e.inputBuffer.getChannelData(0)));
+    };
+    src.connect(node); node.connect(ctx.destination);
+    return { stream: stream, ctx: ctx, node: node, src: src };
+  })();
+}
+
+function pttRelease(res) {
+  if (!res) return;
+  try { if (res.node) res.node.onaudioprocess = null; } catch (e) {}
+  try { if (res.node && res.node.disconnect) res.node.disconnect(); } catch (e) {}
+  try { if (res.src && res.src.disconnect) res.src.disconnect(); } catch (e) {}
+  try { if (res.ctx && res.ctx.state !== "closed") res.ctx.close(); } catch (e) {}
+  try { if (res.stream) res.stream.getTracks().forEach((t) => t.stop()); } catch (e) {}
+}
 /* ==== END PURE ==== */
 
 /* Client diagnostics.
@@ -842,18 +924,13 @@ function liveClose() {
 }
 
 /* ---------------- Route B: utterance upload -> STT/aizuchi --------- */
-let recCtx = null, recStream = null, recChunks = [], recording = false;
-async function recStart() {
-  recStream = await navigator.mediaDevices.getUserMedia({ audio: {
-    echoCancellation: true, noiseSuppression: false, autoGainControl: true } });
-  recCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
-  const src = recCtx.createMediaStreamSource(recStream);
-  const node = recCtx.createScriptProcessor(4096, 1, 1);
+let recChunks = [];
+const pttSession = new PttSession((isLive) => {
+  const gum = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+  const Ctor = window.AudioContext || window.webkitAudioContext;
   recChunks = [];
-  node.onaudioprocess = (e) => { if (recording) recChunks.push(new Float32Array(e.inputBuffer.getChannelData(0))); };
-  src.connect(node); node.connect(recCtx.destination);
-  recCtx._node = node;
-}
+  return pttAcquire(gum, Ctor, isLive, (chunk) => { recChunks.push(chunk); });
+}, pttRelease);
 function recStopToWav() {
   const total = recChunks.reduce((a, c) => a + c.length, 0);
   const flat = new Float32Array(total);
@@ -868,33 +945,29 @@ function recStopToWav() {
   v.setUint32(24, 16000, true); v.setUint32(28, 32000, true); v.setUint16(32, 2, true);
   v.setUint16(34, 16, true); wstr(36, "data"); v.setUint32(40, i16.length * 2, true);
   new Int16Array(buf, 44).set(i16);
-  recStream.getTracks().forEach((t) => t.stop());
-  recCtx.close();
+  recChunks = [];
   return new Blob([buf], { type: "audio/wav" });
 }
 $("pttBtn").onpointerdown = async (e) => {
   e.preventDefault();
-  if (recording) return;
+  if (pttSession.active) return;
   try { $("pttBtn").setPointerCapture(e.pointerId); } catch (err) {}
-  recording = true;
   $("pttBtn").classList.add("rec");
   $("pttBtn").textContent = "聞き取り中… 離すと送信";
-  try {
-    await recStart();
-  } catch (err) {
-    recording = false;
-    $("pttBtn").classList.remove("rec");
-    $("pttBtn").textContent = "押して話す";
-    setStatus("失敗", "マイクを使えませんでした");
-  }
-};
-async function pttFinish() {
-  if (!recording) return;
-  recording = false;
+  const res = await pttSession.press();
+  if (res.ok || res.stale) return;   // stale: released while mic prompt was open
   $("pttBtn").classList.remove("rec");
   $("pttBtn").textContent = "押して話す";
-  if (!recCtx) return;
+  setStatus("失敗", "マイクを使えませんでした");
+};
+async function pttFinish() {
+  if (!pttSession.active) return;
+  const resource = pttSession.finish();
+  $("pttBtn").classList.remove("rec");
+  $("pttBtn").textContent = "押して話す";
+  if (!resource) return;             // mic was still pending; press() discards it
   const wav = recStopToWav();
+  pttRelease(resource);
   setStatus("認識中", "");
   const r = await api("/voice/utterance", "POST", null, wav);
   if (r.status !== 200) { setStatus("失敗", "音声を処理できませんでした"); return; }

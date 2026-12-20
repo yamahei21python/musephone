@@ -16,6 +16,7 @@
   3. GreetingFallbackMonitor: 相手応答後も挨拶が始まらなければ、
      テキスト指示で挨拶と用件提示へ進ませる。
 """
+import threading
 
 # 待機・内部状態の発話を示す強いマーカー。相手への通常発話
 # (挨拶・用件・復唱・お礼・保留の声かけ) には現れない語に絞る。
@@ -74,6 +75,7 @@ class NarrationFilter:
     """
 
     def __init__(self, hold_timeout=1.2):
+        self._lock = threading.RLock()
         self.hold_timeout = hold_timeout
         self.state = "idle"        # idle / holding / playing / dropping
         self.buffer = bytearray()
@@ -102,71 +104,76 @@ class NarrationFilter:
 
     def feed_audio(self, pcm, now):
         """AI音声PCMを入れ、相手へ送ってよいPCMのリストを返す。"""
-        if self.state == "playing":
-            return [pcm]
-        if self.state == "dropping":
-            self.dropped_bytes += len(pcm)
+        with self._lock:
+            if self.state == "playing":
+                return [pcm]
+            if self.state == "dropping":
+                self.dropped_bytes += len(pcm)
+                return []
+            if self.state == "idle":
+                self.state = "holding"
+                self.hold_started_at = now
+                self.turn_text = ""
+            self.buffer += pcm
+            verdict = classify_turn_text(self.turn_text)
+            if verdict == "narration":
+                return self._drop()
+            if verdict == "legit":
+                return self._release()
+            if now - self.hold_started_at >= self.hold_timeout:
+                self.timeout_releases += 1
+                return self._release()
             return []
-        if self.state == "idle":
-            self.state = "holding"
-            self.hold_started_at = now
-            self.turn_text = ""
-        self.buffer += pcm
-        verdict = classify_turn_text(self.turn_text)
-        if verdict == "narration":
-            return self._drop()
-        if verdict == "legit":
-            return self._release()
-        if now - self.hold_started_at >= self.hold_timeout:
-            self.timeout_releases += 1
-            return self._release()
-        return []
 
     def feed_transcript(self, text, now):
         """出力文字起こしチャンクを入れ、解放できるPCMを返す。"""
-        if self.state == "idle":
-            # 文字起こしが音声より先に届く場合。ターン開始として扱う
-            self.state = "holding"
-            self.hold_started_at = now
-            self.turn_text = ""
-        self.turn_text += text or ""
-        if self.state != "holding":
+        with self._lock:
+            if self.state == "idle":
+                # 文字起こしが音声より先に届く場合。ターン開始として扱う
+                self.state = "holding"
+                self.hold_started_at = now
+                self.turn_text = ""
+            self.turn_text += text or ""
+            if self.state != "holding":
+                return []
+            verdict = classify_turn_text(self.turn_text)
+            if verdict == "narration":
+                return self._drop()
+            if verdict == "legit":
+                return self._release()
             return []
-        verdict = classify_turn_text(self.turn_text)
-        if verdict == "narration":
-            return self._drop()
-        if verdict == "legit":
-            return self._release()
-        return []
 
     def update(self, now):
         """タイムアウト解放の定期確認。"""
-        if self.state == "holding" and self.hold_started_at is not None \
-                and now - self.hold_started_at >= self.hold_timeout:
-            self.timeout_releases += 1
-            return self._release()
-        return []
+        with self._lock:
+            if self.state == "holding" and self.hold_started_at is not None \
+                    and now - self.hold_started_at >= self.hold_timeout:
+                self.timeout_releases += 1
+                return self._release()
+            return []
 
     def turn_complete(self, now):
         """ターン終了。保留分は判定して解放/破棄し、次ターンに備える。"""
-        out = []
-        if self.state == "holding":
-            if classify_turn_text(self.turn_text) == "narration":
-                out = self._drop()
-            else:
-                out = self._release()
-        self.state = "idle"
-        self.buffer = bytearray()
-        self.turn_text = ""
-        self.hold_started_at = None
-        return out
+        with self._lock:
+            out = []
+            if self.state == "holding":
+                if classify_turn_text(self.turn_text) == "narration":
+                    out = self._drop()
+                else:
+                    out = self._release()
+            self.state = "idle"
+            self.buffer = bytearray()
+            self.turn_text = ""
+            self.hold_started_at = None
+            return out
 
     def stats(self):
-        return {"dropped_turns": self.dropped_turns,
-                "dropped_bytes": self.dropped_bytes,
-                "released_turns": self.released_turns,
-                "timeout_releases": self.timeout_releases,
-                "last_drop_text": self.last_drop_text}
+        with self._lock:
+            return {"dropped_turns": self.dropped_turns,
+                    "dropped_bytes": self.dropped_bytes,
+                    "released_turns": self.released_turns,
+                    "timeout_releases": self.timeout_releases,
+                    "last_drop_text": self.last_drop_text}
 
 
 class GreetingFallbackMonitor:

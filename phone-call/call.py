@@ -22,6 +22,8 @@ import time
 
 JP_NUMBER = re.compile(r"^0\d{9,10}$")
 CALL_STATES = {0: "idle", 1: "ringing", 2: "offhook"}
+MAX_NONE_STREAK = 5
+WATCH_GRACE_S = 60
 
 
 def normalize(number: str) -> str:
@@ -42,7 +44,11 @@ def run(cmd, dry_run):
     print("+", " ".join(cmd))
     if dry_run:
         return ""
-    out = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        print(f"adb実行失敗: {e}", file=sys.stderr)
+        return ""
     if out.returncode != 0:
         print(out.stderr.strip(), file=sys.stderr)
     return out.stdout
@@ -100,9 +106,20 @@ def cmd_watch(args):
               f"max_seconds={args.max_seconds}（監視・切断はしません）")
         return
     start = None
+    watch_start = time.time()
+    hard_deadline = watch_start + max(args.max_seconds, 0) + WATCH_GRACE_S
+    none_streak = 0
     while True:
         state = call_state(args.serial)
         print(time.strftime("%H:%M:%S"), CALL_STATES.get(state, state), flush=True)
+        if state is None:
+            none_streak += 1
+            if none_streak >= MAX_NONE_STREAK:
+                print(f"状態取得失敗が{none_streak}回連続のため監視終了",
+                      flush=True)
+                return
+        else:
+            none_streak = 0
         if state == 2 and start is None:
             start = time.time()
         if state == 0 and start is not None:
@@ -110,6 +127,10 @@ def cmd_watch(args):
             return
         if start is not None and time.time() - start > args.max_seconds:
             print(f"AUTO-STOP: {args.max_seconds}秒超過のため切断")
+            cmd_hangup(args)
+            return
+        if time.time() > hard_deadline:
+            print("AUTO-STOP: 監視の絶対上限超過のため切断", flush=True)
             cmd_hangup(args)
             return
         time.sleep(2)

@@ -74,5 +74,43 @@ class TestGatedPlayer(unittest.TestCase):
         self.assertIn("聞かれても出さない", prompt)
 
 
+class TestReceiverErrorLoop(unittest.TestCase):
+    def test_consecutive_exceptions_break_without_busy_loop(self):
+        class _BoomClient:
+            def __init__(self):
+                self.calls = 0
+
+            def recv_json(self, timeout=1):
+                self.calls += 1
+                raise RuntimeError("recv boom")
+        client = _BoomClient()
+        rx = mock_call.Receiver(client, GatedPlayer(),
+                                max_consecutive_errors=3,
+                                error_sleep_s=0.001)
+        t0 = time.monotonic()
+        rx.run()
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertEqual(client.calls, 3)
+        self.assertEqual(rx.events[-1][1], "recv_error")
+
+    def test_exception_then_close_resets_streak(self):
+        class _FlakyClient:
+            def __init__(self):
+                self.calls = 0
+
+            def recv_json(self, timeout=1):
+                self.calls += 1
+                if self.calls == 1:
+                    raise RuntimeError("once")
+                return None
+        client = _FlakyClient()
+        rx = mock_call.Receiver(client, GatedPlayer(),
+                                max_consecutive_errors=2,
+                                error_sleep_s=0.001)
+        rx.run()
+        self.assertEqual(client.calls, 2)
+        self.assertEqual(rx.events[-1][1], "close")
+
+
 if __name__ == "__main__":
     unittest.main()

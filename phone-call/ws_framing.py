@@ -13,6 +13,7 @@ WS_LEN_MASK = 0x7F
 WS_LEN_EXT16 = 126
 WS_LEN_EXT64 = 127
 WS_LEN_EXT16_MAX = 1 << 16  # 16bit拡張長で表せる上限
+WS_MAX_FRAME_BYTES = 16 * 1024 * 1024  # フレーム長上限 (16MiB)
 
 
 def try_take_frame(buf):
@@ -39,6 +40,8 @@ def try_take_frame(buf):
             return None
         n = struct.unpack(">Q", buf[pos:pos + 8])[0]
         pos += 8
+    if n > WS_MAX_FRAME_BYTES:
+        raise ValueError(f"frame too large: {n} > {WS_MAX_FRAME_BYTES}")
     mask = None
     if masked:
         if len(buf) < pos + 4:
@@ -57,6 +60,8 @@ def encode_frame(opcode, payload, mask):
     """クライアント→サーバのマスク済みフレーム1個を生成する。"""
     header = bytes([WS_FIN_FLAG | opcode])
     n = len(payload)
+    if n > WS_MAX_FRAME_BYTES:
+        raise ValueError(f"frame too large: {n} > {WS_MAX_FRAME_BYTES}")
     if n < WS_LEN_EXT16:
         header += bytes([WS_MASK_FLAG | n])
     elif n < WS_LEN_EXT16_MAX:

@@ -26,6 +26,30 @@ _FWD_MISSING_PROXY_MSG = (
 _FWD_BAD_HOST_MSG = "could not parse proxy host from HTTPS_PROXY"
 
 
+MAX_HEADER_BYTES = 65536
+
+
+def redact_proxy_url(url=None):
+    """認証情報を除いた scheme://host[:port] を返す。不正なら固定文言。"""
+    if url is None:
+        url = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or ""
+    try:
+        u = urllib.parse.urlparse(url)
+        scheme = u.scheme or "http"
+        host = u.hostname
+    except ValueError:
+        return "<invalid proxy URL>"
+    if not host:
+        return "<invalid proxy URL>"
+    try:
+        port = u.port
+    except ValueError:
+        port = None
+    if ":" in host:
+        host = f"[{host}]"
+    return f"{scheme}://{host}:{port}" if port else f"{scheme}://{host}"
+
+
 def _proxy_url():
     """HTTPS_PROXY を解析して返す。未設定・不正は明確な RuntimeError。"""
     url = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
@@ -33,7 +57,8 @@ def _proxy_url():
         raise RuntimeError(_MISSING_PROXY_MSG)
     u = urllib.parse.urlparse(url)
     if not u.hostname:
-        raise RuntimeError(f"HTTPS_PROXY のURLにホスト名がない: {url!r}")
+        raise RuntimeError(
+            f"HTTPS_PROXY のURLにホスト名がない: {redact_proxy_url(url)}")
     return u
 
 
@@ -52,14 +77,16 @@ def proxy_endpoint(proxy_port=None, *, error_cls=RuntimeError,
     if not u.hostname:
         if bad_host_msg is not None:
             raise error_cls(bad_host_msg)
-        raise error_cls(f"HTTPS_PROXY のURLにホスト名がない: {url!r}")
+        raise error_cls(
+            f"HTTPS_PROXY のURLにホスト名がない: {redact_proxy_url(url)}")
     if proxy_port is not None:
         port = proxy_port
     else:
         try:
             port = u.port or DEFAULT_PROXY_PORT
         except ValueError as e:
-            raise error_cls(f"HTTPS_PROXY のポートが不正: {url!r}") from e
+            raise error_cls(
+                f"HTTPS_PROXY のポートが不正: {redact_proxy_url(url)}") from e
     auth = ""
     if u.username:
         user, password = u.username, u.password or ""
@@ -78,7 +105,7 @@ def connect_direct(host=PI_HOST, port=19001, timeout=30):
         proxy_port = u.port or DEFAULT_PROXY_PORT
     except ValueError as e:
         raise RuntimeError(
-            f"HTTPS_PROXY のポートが不正: {u.geturl()!r}") from e
+            f"HTTPS_PROXY のポートが不正: {redact_proxy_url(u.geturl())}") from e
     s = socket.create_connection((u.hostname, proxy_port), timeout=timeout)
     lines = [f"CONNECT {host}:{port} HTTP/1.1", f"Host: {host}:{port}"]
     if u.username:
@@ -94,6 +121,9 @@ def connect_direct(host=PI_HOST, port=19001, timeout=30):
             if not chunk:
                 raise ConnectionError("proxy closed during CONNECT")
             buf += chunk
+            if len(buf) > MAX_HEADER_BYTES:
+                raise ConnectionError(
+                    f"CONNECT response headers exceed {MAX_HEADER_BYTES} bytes")
     except OSError:
         s.close()
         raise
@@ -107,8 +137,12 @@ def connect_direct(host=PI_HOST, port=19001, timeout=30):
         # ここでは想定外として扱う (Pi側は認証待ちで先に送らない設計)。
         s.close()
         raise ConnectionError(f"unexpected early data: {len(rest)} bytes")
-    s.settimeout(None)
-    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    try:
+        s.settimeout(None)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        s.close()
+        raise
     return s
 
 
@@ -178,6 +212,9 @@ def open_tunnel(target_host, target_port, *, proxy_port=None,
                 raise ConnectionError(
                     "proxy closed connection during CONNECT")
             buf += chunk
+            if len(buf) > MAX_HEADER_BYTES:
+                raise ConnectionError(
+                    f"CONNECT response headers exceed {MAX_HEADER_BYTES} bytes")
     except OSError:
         s.close()
         raise
@@ -192,9 +229,13 @@ def open_tunnel(target_host, target_port, *, proxy_port=None,
     # The handshake timeout must not survive into the relay phase: left at
     # 30 s, an idle connection (adb sends nothing between commands) raised
     # TimeoutError inside relay() and tore the tunnel down every 30 s.
-    s.settimeout(None)
-    if keepalive:
-        _apply_keepalive(s)
-    if nodelay:
-        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    try:
+        s.settimeout(None)
+        if keepalive:
+            _apply_keepalive(s)
+        if nodelay:
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        s.close()
+        raise
     return s, rest

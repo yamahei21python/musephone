@@ -2,7 +2,9 @@
 import argparse
 import contextlib
 import io
+import sqlite3
 import unittest
+from unittest import mock
 
 import helpers  # noqa: F401
 import store_call
@@ -127,6 +129,31 @@ class TestCliErrorCapture(unittest.TestCase):
             rc = store_call.main(["--db", ":memory:", "show", "--job", "99"])
         self.assertEqual(rc, 2)
         self.assertIn("存在しません", buf.getvalue())
+
+    def test_operational_error_in_dial_returns_2(self):
+        q, jid = _approved_job()
+        err = sqlite3.OperationalError("database is locked")
+        original = q.transition
+
+        def boom(job_id, new_state, **fields):
+            if new_state == "dialing":
+                raise err
+            return original(job_id, new_state, **fields)
+        with mock.patch.object(q, "transition", side_effect=boom):
+            rc, out = _dial(q, jid, _BaseOrch)
+        self.assertEqual(rc, 2)
+        self.assertIn("DBエラー", out)
+        self.assertEqual(q.get(jid)["state"], "queued")
+
+    def test_main_operational_error_returns_2(self):
+        buf = io.StringIO()
+        with mock.patch.object(
+                store_call, "cmd_show",
+                side_effect=sqlite3.OperationalError("locked")), \
+                contextlib.redirect_stdout(buf):
+            rc = store_call.main(["--db", ":memory:", "show", "--job", "1"])
+        self.assertEqual(rc, 2)
+        self.assertIn("DB操作失敗", buf.getvalue())
 
 
 if __name__ == "__main__":

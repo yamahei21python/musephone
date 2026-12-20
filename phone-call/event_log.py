@@ -13,8 +13,11 @@ import re
 import threading
 import time
 
-_SECRET_KEYS = ("token", "auth", "key", "secret", "password", "passwd",
-                "pwd", "credential", "cookie", "session")
+# 秘密キーは完全一致または接尾辞で判定する (部分一致だと author/keycode
+# 等の無関係なキーまで落とすため)。session 単体は許可 (値は下の mask で処理)。
+_SECRET_SUFFIXES = ("token", "auth", "secret", "password", "passwd", "pwd",
+                    "credential", "cookie", "sessionid", "apikey", "key")
+_SECRET_EXACT = {"key", "authorization"}
 # 国内10〜11桁 (0始まり) と国際表記 (+81)。区切り文字を許容する
 _PHONE_RE = re.compile(
     r"(?<![\d+])(?:"
@@ -24,6 +27,10 @@ _PHONE_RE = re.compile(
 # sessionResumptionUpdateのnewHandle等、UUID形式の再開トークンを残さない
 _UUID_RE = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
                       r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
+# MAC (colon区切り、bluezノード名のunderscore区切りにも対応)
+_MAC_RE = re.compile(
+    r"(?i)(?<![0-9a-f])([0-9a-f]{2}([:_])[0-9a-f]{2}"
+    r"(?:\2[0-9a-f]{2}){4})(?![0-9a-f])")
 
 
 def _norm_key(key):
@@ -32,12 +39,28 @@ def _norm_key(key):
 
 def _is_secret_key(key):
     nk = _norm_key(key)
-    return any(s in nk for s in _SECRET_KEYS)
+    if not nk:
+        return False
+    return nk in _SECRET_EXACT or any(nk.endswith(s) for s in _SECRET_SUFFIXES)
 
 
 def _mask_phone(m):
     digits = re.sub(r"\D", "", m.group())
     return "***" + digits[-4:]
+
+
+def _mask_mac(m):
+    mac = m.group(1).upper()
+    return "**:**:**:**:**:" + mac[-2:]
+
+
+def mask_phone_uuid(text):
+    text = _UUID_RE.sub(lambda m: "***" + m.group()[-4:], text)
+    return _PHONE_RE.sub(_mask_phone, text)
+
+
+def mask_text(text):
+    return mask_phone_uuid(_MAC_RE.sub(_mask_mac, text))
 
 
 def sanitize(obj):
@@ -47,8 +70,7 @@ def sanitize(obj):
     if isinstance(obj, (list, tuple)):
         return [sanitize(v) for v in obj]
     if isinstance(obj, str):
-        obj = _UUID_RE.sub(lambda m: "***" + m.group()[-4:], obj)
-        return _PHONE_RE.sub(_mask_phone, obj)
+        return mask_text(obj)
     if isinstance(obj, (int, float, bool)) or obj is None:
         return obj
     return sanitize(str(obj))
@@ -71,6 +93,10 @@ class EventLog:
             pass
         self._f = open(path, "a", buffering=1)
 
+    def _ensure_open(self):
+        if self._f is None or self._f.closed:
+            self._f = open(self.path, "a", buffering=1)
+
     def emit(self, event, data=None):
         rec = {
             "ts": datetime.datetime.now(datetime.timezone.utc)
@@ -84,13 +110,26 @@ class EventLog:
         line = json.dumps(rec, ensure_ascii=False) + "\n"
         with self.lock:
             try:
+                self._ensure_open()
                 if self._f.tell() > self.max_bytes:
-                    self._f.close()
-                    os.replace(self.path, self.path + ".1")
-                    self._f = open(self.path, "a", buffering=1)
+                    try:
+                        self._f.close()
+                        os.replace(self.path, self.path + ".1")
+                    except (OSError, ValueError):
+                        pass
+                    # 回転失敗後も続行できるよう必ず再オープン
+                    try:
+                        self._ensure_open()
+                    except OSError:
+                        pass
+                self._ensure_open()
                 self._f.write(line)
-            except OSError:
-                pass
+            except (OSError, ValueError):
+                try:
+                    self._ensure_open()
+                    self._f.write(line)
+                except (OSError, ValueError):
+                    pass
         return rec
 
     def close(self):

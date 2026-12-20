@@ -44,6 +44,7 @@ WS_RECV_SLICE_S = 0.05
 WS_CLOSE_CODE_LEN = 2
 WS_REASON_MAX = 500
 WS_BODY_MAX = 500
+CONNECT_RESPONSE_MAX = 16384
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 # 2026-12-20 遅延実験 (latency_experiment.py / TEST-REPORT参照):
 # 旧 native-audio は応答遅延2.5〜4.0秒、新世代Liveは約0.8秒。
@@ -241,11 +242,13 @@ def build_audio_message(pcm16k: bytes):
 def parse_server_message(msg: dict):
     """サーバーメッセージ -> (pcm24k or None, transcript or None, turn_complete)"""
     sc = msg.get("serverContent") or {}
-    pcm = None
+    chunks = []
     for part in (sc.get("modelTurn") or {}).get("parts", []):
         inline = part.get("inlineData") or {}
-        if inline.get("data"):
-            pcm = base64.b64decode(inline["data"])
+        data = inline.get("data")
+        if data:
+            chunks.append(base64.b64decode(data))
+    pcm = b"".join(chunks) if chunks else None
     transcript = None
     for key in ("inputTranscription", "outputTranscription"):
         t = (sc.get(key) or {}).get("text")
@@ -348,31 +351,47 @@ class RealLiveClient:
 
     # ---- transport ----
     def _open_tls(self, timeout):
-        proxy = os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY")
-        if proxy:
-            p = urllib.parse.urlparse(proxy)
-            raw = socket.create_connection((p.hostname, p.port or 8080), timeout)
-            req = (f"CONNECT {LIVE_HOST}:443 HTTP/1.1\r\n"
-                   f"Host: {LIVE_HOST}:443\r\n\r\n").encode()
-            raw.sendall(req)
-            resp = b""
-            while b"\r\n\r\n" not in resp:
-                chunk = raw.recv(4096)
-                if not chunk:
-                    break
-                resp += chunk
-            status = resp.split(b"\r\n", 1)[0].decode("iso-8859-1", "replace")
-            if " 200" not in status:
-                raw.close()
-                raise ConnectionError(f"proxy CONNECT failed: {status}")
-            # CONNECT応答の余りは通常無いが、あればTLS前に捨てられないので保持
-            self._buf = resp.split(b"\r\n\r\n", 1)[1]
-            if self._buf:
-                raise ConnectionError("unexpected bytes after CONNECT response")
-        else:
-            raw = socket.create_connection((LIVE_HOST, 443), timeout)
-        ctx = ssl.create_default_context()
-        return ctx.wrap_socket(raw, server_hostname=LIVE_HOST)
+        raw = None
+        try:
+            proxy = os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY")
+            if proxy:
+                p = urllib.parse.urlparse(proxy)
+                raw = socket.create_connection(
+                    (p.hostname, p.port or 8080), timeout)
+                req = (f"CONNECT {LIVE_HOST}:443 HTTP/1.1\r\n"
+                       f"Host: {LIVE_HOST}:443\r\n\r\n").encode()
+                raw.sendall(req)
+                resp = b""
+                while b"\r\n\r\n" not in resp:
+                    chunk = raw.recv(4096)
+                    if not chunk:
+                        break
+                    resp += chunk
+                    if len(resp) > CONNECT_RESPONSE_MAX:
+                        raise ConnectionError(
+                            "proxy CONNECT response too large")
+                status = resp.split(b"\r\n", 1)[0].decode(
+                    "iso-8859-1", "replace")
+                if " 200" not in status:
+                    raise ConnectionError(f"proxy CONNECT failed: {status}")
+                # CONNECT応答の余りは通常無いが、あればTLS前に捨てられないので保持
+                remainder = resp.split(b"\r\n\r\n", 1)[1]
+                if remainder:
+                    raise ConnectionError(
+                        "unexpected bytes after CONNECT response")
+                self._buf = b""
+            else:
+                raw = socket.create_connection((LIVE_HOST, 443), timeout)
+            ctx = ssl.create_default_context()
+            return ctx.wrap_socket(raw, server_hostname=LIVE_HOST)
+        finally:
+            # 成功時はwrap_socketがfdをdetach済みのためcloseしても
+            # TLSソケットに影響しない。失敗時も全経路でrawを閉じる。
+            if raw is not None:
+                try:
+                    raw.close()
+                except Exception:
+                    pass
 
     def _close_snapshot(self, kind, code=None, reason=""):
         """切断時点の状態を切り分け用にまとめる (handleはマスク)。"""

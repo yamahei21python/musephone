@@ -251,22 +251,31 @@ def unread_count(conn):
 
 def sweep_expired_leases(conn):
     now = time.time()
+    cutoff = now - LEASE_SECS
     rows = conn.execute(
         "SELECT id, attempts FROM jobs WHERE state='claimed' AND claimed_at < ?",
-        (now - LEASE_SECS,),
+        (cutoff,),
     ).fetchall()
+    changed = False
     for row in rows:
+        # Conditional on the same lease that was observed: if another
+        # writer already completed/re-queued/re-claimed the row between
+        # the SELECT and this UPDATE, leave it alone.
         if row["attempts"] >= MAX_ATTEMPTS:
-            conn.execute(
-                "UPDATE jobs SET state='failed', error='lease expired, attempts exhausted', updated_at=? WHERE id=?",
-                (now, row["id"]),
+            cur = conn.execute(
+                "UPDATE jobs SET state='failed', error='lease expired, attempts exhausted', updated_at=? "
+                "WHERE id=? AND state='claimed' AND claimed_at < ?",
+                (now, row["id"], cutoff),
             )
         else:
-            conn.execute(
-                "UPDATE jobs SET state='queued', worker=NULL, claimed_at=NULL, updated_at=? WHERE id=?",
-                (now, row["id"]),
+            cur = conn.execute(
+                "UPDATE jobs SET state='queued', worker=NULL, claimed_at=NULL, updated_at=? "
+                "WHERE id=? AND state='claimed' AND claimed_at < ?",
+                (now, row["id"], cutoff),
             )
-    if rows:
+        if cur.rowcount:
+            changed = True
+    if changed:
         conn.commit()
 
 
@@ -417,10 +426,12 @@ class Handler(BaseHTTPRequestHandler):
         self._body_primed = True
         self._body_cache = {}
         self._body_error = None
+        self._body_fatal = False
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             self._body_error = BadBody("invalid Content-Length")
+            self._body_fatal = True
             self.close_connection = True
             return
         if self.headers.get("Transfer-Encoding"):
@@ -428,12 +439,22 @@ class Handler(BaseHTTPRequestHandler):
             # be consumed safely: answer and close rather than leave bytes
             # that would be parsed as the start of the next request.
             self._body_error = BadBody("chunked bodies are not supported")
+            self._body_fatal = True
+            self.close_connection = True
+            return
+        if length < 0:
+            # rfile.read(-1) would block until EOF instead of reading a
+            # body; a negative length is a framing error, not a drainable
+            # request.
+            self._body_error = BadBody("invalid Content-Length")
+            self._body_fatal = True
             self.close_connection = True
             return
         if length == 0:
             return
         if length > MAX_JSON_BODY:
             self._body_error = BadBody("body too large")
+            self._body_fatal = True
             self.close_connection = True
             return
         raw = self.rfile.read(length)
@@ -490,8 +511,11 @@ class Handler(BaseHTTPRequestHandler):
         self._body_primed = False
         self._body_cache = {}
         self._body_error = None
+        self._body_fatal = False
         if method == "POST" and path != "/voice/utterance":
             self._prime_body()
+        if getattr(self, "_body_fatal", False):
+            raise self._body_error
         if not self._auth_ok():
             # Close rather than risk an unread body (e.g. /voice/utterance,
             # which is excluded from priming) desyncing the next keep-alive
@@ -566,8 +590,8 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     length = int(self.headers.get("Content-Length") or 0)
                 except ValueError:
-                    length = 0
-                if length == 0 or length > 20 * 1024 * 1024:
+                    length = -1
+                if length <= 0 or length > 20 * 1024 * 1024:
                     self.close_connection = True
                     return self._send(400, {"error": "audio body missing or too large"})
                 audio_bytes = self.rfile.read(length)
@@ -738,13 +762,39 @@ class Handler(BaseHTTPRequestHandler):
                         state = latest["state"] if latest else "gone"
                         return self._send(409, {"error": f"cannot fail from state {state}"})
                 elif action == "cancel":
-                    if row["state"] == "queued":
-                        conn.execute(
-                            "UPDATE jobs SET state='cancelled', updated_at=? WHERE id=?", (now, job_id))
-                    elif row["state"] == "claimed":
-                        conn.execute(
-                            "UPDATE jobs SET cancel_requested=1, updated_at=? WHERE id=?", (now, job_id))
-                    conn.commit()
+                    # State-conditional updates with a bounded retry: the
+                    # row read above may be stale if another writer raced
+                    # us, so never overwrite the newer state.
+                    for _ in range(2):
+                        cur_row = conn.execute(
+                            "SELECT state FROM jobs WHERE id=?", (job_id,)).fetchone()
+                        if not cur_row:
+                            return self._send(404, {"error": "job not found"})
+                        cur_state = cur_row["state"]
+                        if cur_state == "queued":
+                            cur = conn.execute(
+                                "UPDATE jobs SET state='cancelled', updated_at=? WHERE id=? AND state='queued'",
+                                (now, job_id),
+                            )
+                            conn.commit()
+                            if cur.rowcount:
+                                break
+                            continue
+                        if cur_state == "claimed":
+                            cur = conn.execute(
+                                "UPDATE jobs SET cancel_requested=1, updated_at=? WHERE id=? AND state='claimed'",
+                                (now, job_id),
+                            )
+                            conn.commit()
+                            if cur.rowcount:
+                                break
+                            continue
+                        break
+                    else:
+                        latest = conn.execute(
+                            "SELECT state FROM jobs WHERE id=?", (job_id,)).fetchone()
+                        state = latest["state"] if latest else "gone"
+                        return self._send(409, {"error": f"cannot cancel from state {state}"})
                 else:
                     return self._send(404, {"error": "unknown action"})
                 row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()

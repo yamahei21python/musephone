@@ -145,6 +145,42 @@ class StopMarkerTest(PhoneTestBase):
                          ("shell", "cat", "/sdcard/window_dump.xml"))
 
 
+class AtomicStateTest(PhoneTestBase):
+    def test_parallel_processes_do_not_lose_updates(self):
+        self.write_state(actions=0, max_actions=100000,
+                         deadline=time.time() + 300)
+        bridge = os.path.dirname(os.path.abspath(phone.__file__))
+        worker = (
+            "import sys\n"
+            f"sys.path.insert(0, {bridge!r})\n"
+            "import phone\n"
+            "phone.STATE = phone.Path(sys.argv[1])\n"
+            "phone.LOGDIR = phone.Path(sys.argv[2])\n"
+            "n = int(sys.argv[3])\n"
+            "for _ in range(n):\n"
+            "    phone.guard('tap')\n"
+        )
+        procs = [
+            subprocess.Popen([sys.executable, "-c", worker,
+                              str(self.tmp / "state.json"),
+                              str(self.tmp / "logs"), "10"])
+            for _ in range(4)
+        ]
+        for p in procs:
+            self.assertEqual(p.wait(timeout=60), 0)
+        self.assertEqual(self.read_state()["actions"], 40)
+        self.assertEqual(list(self.tmp.glob(".state.*.tmp")), [])
+
+    def test_save_state_leaves_no_temp_file_and_valid_json(self):
+        self.write_state(actions=3)
+        with phone.state_locked():
+            st = phone.load_state()
+            st["actions"] = 4
+            phone.save_state(st)
+        self.assertEqual(self.read_state()["actions"], 4)
+        self.assertEqual(list(self.tmp.glob(".state.*.tmp")), [])
+
+
 class EscapeAndRegexTest(unittest.TestCase):
     def test_escape_input_text(self):
         self.assertEqual(phone.escape_input_text("hi there"), "hi%sthere")

@@ -241,12 +241,47 @@ class FrameChannelRecvTest(unittest.TestCase):
 
     def test_audio_payload_and_ctrl_dict_dispatch(self):
         raw = (_wire(framing.pack_frame(0, 0, b"PAY", framing.TYPE_AUDIO))
-               + _wire(framing.pack_frame(1, 0, b"[1, 2]", framing.TYPE_CTRL)))
+               + _wire(framing.pack_frame(1, 0, b'{"a": [1, 2]}',
+                                         framing.TYPE_CTRL)))
         _, audio, ctrl, _ = _drain([raw])
         self.assertIsInstance(audio[0], bytes)
         self.assertEqual(audio[0], b"PAY")
-        self.assertIsInstance(ctrl[0], list)
-        self.assertEqual(ctrl[0], [1, 2])
+        self.assertEqual(ctrl, [{"a": [1, 2]}])
+
+    def test_ctrl_non_dict_json_skipped_and_continues(self):
+        for payload in (b"[]", b"1", b'"s"', b"[1, 2]"):
+            with self.subTest(payload=payload):
+                raw = b"".join(_wire(f) for f in (
+                    framing.pack_frame(0, 0, payload, framing.TYPE_CTRL),
+                    framing.pack_frame(1, 0, b'{"ok": 1}', framing.TYPE_CTRL),
+                    framing.pack_frame(2, 0, b"a", framing.TYPE_AUDIO),
+                ))
+                _, audio, ctrl, closed = _drain([raw])
+                self.assertEqual(ctrl, [{"ok": 1}])
+                self.assertEqual(audio, [b"a"])
+                self.assertEqual(closed, [1])
+
+    def test_callback_exceptions_close_once_and_propagate(self):
+        raw = b"".join(_wire(f) for f in (
+            framing.pack_frame(0, 0, b"a", framing.TYPE_AUDIO),
+            framing.pack_frame(1, 0, b'{"x": 1}', framing.TYPE_CTRL),
+        ))
+        for which in ("audio", "ctrl"):
+            with self.subTest(which=which):
+                closed = []
+
+                def boom(_):
+                    raise RuntimeError("cb failure")
+
+                ch = framing.FrameChannel(FakeSocket([raw]), t0=0.0)
+                with self.assertRaises(RuntimeError):
+                    if which == "audio":
+                        ch.recv_loop(boom, lambda o: None,
+                                     lambda: closed.append(1))
+                    else:
+                        ch.recv_loop(lambda p: None, boom,
+                                     lambda: closed.append(1))
+                self.assertEqual(closed, [1])
 
     def test_eof_calls_on_close_once(self):
         _, audio, ctrl, closed = _drain([])

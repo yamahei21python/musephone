@@ -27,6 +27,8 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 QUEUE = os.environ.get("QUEUE_URL", "http://127.0.0.1:8765")
 RELAY = os.environ.get("RELAY_URL", "http://127.0.0.1:18765")
 TOKEN_PATH = os.path.join(BASE, ".auth_token")
+MAILBOX_CAPACITY = 5   # the relay's FIFO cap; targeting more can never succeed
+MINT_PAUSE = 0.2       # pause between mints when topping up several tokens
 
 
 def device_token():
@@ -132,7 +134,7 @@ def arg(name, default):
 def main():
     once = "--once" in sys.argv
     interval = float(arg("--interval", 120))
-    target = int(arg("--target", 2))
+    target = max(0, min(int(arg("--target", 2)), MAILBOX_CAPACITY))
     if not TOKEN:
         raise SystemExit(f"device token not found: {TOKEN_PATH}")
     log(f"started (queue={QUEUE}, relay={RELAY}, interval={interval}s, target={target})")
@@ -148,7 +150,12 @@ def main():
                 attempt = 0 if ok else attempt + 1
             elif level < target:
                 log(f"mailbox low ({level}/{target})")
-                while level is not None and level < target:
+                # Bounded top-up: at most the missing slots (capacity was
+                # clamped above), and stop as soon as the reported count
+                # does not grow — a stale/legacy /token/state must not turn
+                # this into an endless mint loop.
+                budget = max(0, target - level)
+                while level is not None and level < target and budget > 0:
                     ok, hint = top_up(attempt)
                     if not ok:
                         # Honour the server's Retry-After instead of
@@ -157,7 +164,16 @@ def main():
                         attempt = attempt + 1 if hint is not None else 0
                         break
                     attempt = 0
-                    level = stock_level()
+                    budget -= 1
+                    new_level = stock_level()
+                    if new_level is None or new_level <= level:
+                        if new_level is not None:
+                            log(f"mailbox did not grow ({level} -> {new_level}); stopping this cycle")
+                        level = new_level
+                        break
+                    level = new_level
+                    if level < target and budget > 0:
+                        time.sleep(MINT_PAUSE)
         except Exception as e:  # a bad cycle must not kill the service
             log(f"cycle error: {e}")
         if once:

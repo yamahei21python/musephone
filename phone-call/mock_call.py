@@ -91,7 +91,8 @@ def tts_pcm16k(text: str) -> bytes:
 class Receiver(threading.Thread):
     """Live からのメッセージを時刻付きで収集する。"""
 
-    def __init__(self, client, gate):
+    def __init__(self, client, gate, max_consecutive_errors=5,
+                 error_sleep_s=0.05):
         super().__init__(daemon=True)
         self.client = client
         self.gate = gate
@@ -99,18 +100,28 @@ class Receiver(threading.Thread):
         self.transcripts = []   # (t, kind, text)
         self.stop_flag = False
         self.t0 = time.monotonic()
+        self.max_consecutive_errors = max_consecutive_errors
+        self.error_sleep_s = error_sleep_s
 
     def now(self):
         return time.monotonic() - self.t0
 
     def run(self):
+        consecutive_errors = 0
         while not self.stop_flag:
             try:
                 msg = self.client.recv_json(timeout=1)
-            except Exception:
+            except Exception as e:
                 if self.stop_flag:
                     return
+                consecutive_errors += 1
+                if consecutive_errors >= self.max_consecutive_errors:
+                    self.events.append((self.now(), "recv_error", str(e)))
+                    return
+                if self.error_sleep_s > 0:
+                    time.sleep(self.error_sleep_s)
                 continue
+            consecutive_errors = 0
             if msg is None:
                 self.events.append((self.now(), "close", ""))
                 return

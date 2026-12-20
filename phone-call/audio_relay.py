@@ -66,12 +66,19 @@ class TcpReceiver(threading.Thread):
     def __init__(self, port, codec, on_pcm, host="0.0.0.0"):
         super().__init__(daemon=True)
         self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.srv.bind((host, port))
-        self.srv.listen(1)
+        try:
+            self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.srv.bind((host, port))
+            self.srv.listen(1)
+            self.port = self.srv.getsockname()[1]
+        except Exception:
+            try:
+                self.srv.close()
+            except OSError:
+                pass
+            raise
         self.codec = codec
         self.on_pcm = on_pcm
-        self.port = self.srv.getsockname()[1]
         self.stats = {"received": 0, "stale_dropped": 0}
 
     def _read_exact(self, conn, n):

@@ -104,37 +104,40 @@ class FrameChannel:
                 close_once()
                 return None
 
-        while True:
-            while len(buf) < LEN.size:
-                chunk = read_more()
-                if chunk is None:
-                    return
-                if not chunk:
-                    close_once()
-                    return
-                buf += chunk
-            (flen,) = LEN.unpack(buf[:LEN.size])
-            while len(buf) < LEN.size + flen:
-                chunk = read_more()
-                if chunk is None:
-                    return
-                if not chunk:
-                    close_once()
-                    return
-                buf += chunk
-            data, buf = buf[LEN.size:LEN.size + flen], buf[LEN.size + flen:]
-            self.recv_bytes += LEN.size + flen
-            try:
-                ftype, seq, ts, payload = unpack_frame(data)
-            except ValueError:
-                continue
-            if ftype == TYPE_AUDIO:
-                self.last_seq = seq
-                on_audio(payload)
-            elif ftype == TYPE_CTRL:
+        try:
+            while True:
+                while len(buf) < LEN.size:
+                    chunk = read_more()
+                    if chunk is None:
+                        return
+                    if not chunk:
+                        return
+                    buf += chunk
+                (flen,) = LEN.unpack(buf[:LEN.size])
+                while len(buf) < LEN.size + flen:
+                    chunk = read_more()
+                    if chunk is None:
+                        return
+                    if not chunk:
+                        return
+                    buf += chunk
+                data, buf = buf[LEN.size:LEN.size + flen], buf[LEN.size + flen:]
+                self.recv_bytes += LEN.size + flen
                 try:
-                    obj = json.loads(payload.decode())
-                except (ValueError, UnicodeDecodeError):
+                    ftype, seq, ts, payload = unpack_frame(data)
+                except ValueError:
                     continue
-                on_ctrl(obj)
-            # TYPE_BYE / 未知タイプは無視 (挙動維持)
+                if ftype == TYPE_AUDIO:
+                    self.last_seq = seq
+                    on_audio(payload)
+                elif ftype == TYPE_CTRL:
+                    try:
+                        obj = json.loads(payload.decode())
+                    except (ValueError, UnicodeDecodeError):
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    on_ctrl(obj)
+                # TYPE_BYE / 未知タイプは無視 (挙動維持)
+        finally:
+            close_once()

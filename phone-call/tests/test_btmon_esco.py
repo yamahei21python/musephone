@@ -97,6 +97,64 @@ class TestPruneBtmonFiles(unittest.TestCase):
         self.assertEqual(prune_btmon_files("/nonexistent-dir-xyz"), [])
 
 
+class _FakeStdout:
+    def __init__(self, lines):
+        self.lines = lines
+        self.closed = False
+
+    def __iter__(self):
+        return iter(self.lines)
+
+    def close(self):
+        self.closed = True
+
+
+class TestDecodeFilteredCleanup(unittest.TestCase):
+    def _run(self, wait_side_effect):
+        with tempfile.TemporaryDirectory() as d:
+            cap = BtmonCapture(d, "suffix")
+            with open(cap.btsnoop_path, "w") as f:
+                f.write("x")
+            stdout = _FakeStdout(["SCO packet\n"])
+            proc = mock.Mock()
+            proc.stdout = stdout
+            proc.wait.side_effect = wait_side_effect
+            with mock.patch.object(subprocess, "Popen", return_value=proc):
+                n = cap._decode_filtered()
+            return proc, stdout, n
+
+    def test_terminate_wait_and_close(self):
+        proc, stdout, n = self._run([0])
+        self.assertEqual(n, 1)
+        proc.terminate.assert_called_once()
+        proc.kill.assert_not_called()
+        proc.wait.assert_called_once_with(timeout=10)
+        self.assertTrue(stdout.closed)
+
+    def test_wait_timeout_kills_and_closes(self):
+        proc, stdout, _ = self._run(
+            [subprocess.TimeoutExpired("btmon", 10), 0])
+        proc.terminate.assert_called_once()
+        proc.kill.assert_called_once()
+        self.assertEqual(proc.wait.call_count, 2)
+        self.assertTrue(stdout.closed)
+
+    def test_filter_error_still_cleans_up(self):
+        with tempfile.TemporaryDirectory() as d:
+            cap = BtmonCapture(d, "suffix")
+            with open(cap.btsnoop_path, "w") as f:
+                f.write("x")
+            stdout = _FakeStdout([])
+            proc = mock.Mock()
+            proc.stdout = stdout
+            with mock.patch.object(subprocess, "Popen", return_value=proc), \
+                    mock.patch("bt.filter_btmon_lines",
+                               side_effect=RuntimeError("boom")):
+                self.assertEqual(cap._decode_filtered(), 0)
+            proc.terminate.assert_called_once()
+            self.assertTrue(stdout.closed)
+
+
 class TestBtmonCaptureStop(unittest.TestCase):
     def test_chown_timeout_does_not_raise(self):
         with tempfile.TemporaryDirectory() as d:

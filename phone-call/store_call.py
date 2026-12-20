@@ -21,6 +21,7 @@
 import argparse
 import os
 import re
+import sqlite3
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -124,10 +125,16 @@ def cmd_dial(q, args, orchestrator_factory=None):
     except InvalidTransition as e:
         print(f"発信不可: {e}")
         return 2
+    except sqlite3.OperationalError as e:
+        print(f"発信不可: DBエラー: {e}")
+        return 2
     try:
         q.transition(args.job, "talking")
     except (InvalidTransition, KeyError) as e:
         print(f"発信不可: {e}")
+        return 2
+    except sqlite3.OperationalError as e:
+        print(f"発信不可: DBエラー: {e}")
         return 2
     transcript = None
     try:
@@ -208,16 +215,19 @@ def main(argv=None):
     p.add_argument("--job", type=int, required=True)
     p.add_argument("--approved", action="store_true")
     args = ap.parse_args(argv)
-    q = JobQueue(args.db)
-    try:
-        return {"enqueue": cmd_enqueue, "approve": cmd_approve,
-                "show": cmd_show, "dial": cmd_dial}[args.cmd](q, args)
-    except KeyError as e:
-        print(f"エラー: ジョブが存在しません: {e}")
-        return 2
-    except InvalidTransition as e:
-        print(f"エラー: 遷移不可: {e}")
-        return 2
+    with JobQueue(args.db) as q:
+        try:
+            return {"enqueue": cmd_enqueue, "approve": cmd_approve,
+                    "show": cmd_show, "dial": cmd_dial}[args.cmd](q, args)
+        except KeyError as e:
+            print(f"エラー: ジョブが存在しません: {e}")
+            return 2
+        except InvalidTransition as e:
+            print(f"エラー: 遷移不可: {e}")
+            return 2
+        except sqlite3.OperationalError as e:
+            print(f"エラー: DB操作失敗: {e}")
+            return 2
 
 
 if __name__ == "__main__":

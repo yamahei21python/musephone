@@ -14,10 +14,12 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -277,6 +279,29 @@ def raw_request_expect_eof(port, request_bytes, timeout=3):
         return b"".join(chunks)
 
 
+class _HookConn:
+    """sqlite3 connection proxy that runs a hook before matching SQL."""
+    def __init__(self, inner, hook):
+        self._inner = inner
+        self._hook = hook
+
+    def execute(self, sql, params=()):
+        self._hook(sql, params)
+        return self._inner.execute(sql, params)
+
+    def commit(self):
+        return self._inner.commit()
+
+    def rollback(self):
+        return self._inner.rollback()
+
+    def close(self):
+        return self._inner.close()
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
 class QueueServerTest(unittest.TestCase):
     def _load(self, tmp, token="t" * 32):
         qs = load_by_path("queue_server_under_test",
@@ -366,6 +391,133 @@ class QueueServerTest(unittest.TestCase):
                     {"result": {}}, token=token)
                 self.assertEqual(code, 409)
 
+    def test_negative_content_length_is_rejected_and_closed(self):
+        token = "t" * 32
+        with tempfile.TemporaryDirectory() as tmp:
+            qs = self._load(tmp, token=token)
+            with running_server(qs.Handler) as port:
+                req = ("POST /jobs HTTP/1.1\r\nHost: x\r\n"
+                       f"Authorization: Bearer {token}\r\n"
+                       "Content-Length: -1\r\n\r\n").encode()
+                resp = raw_request_expect_eof(port, req)
+                self.assertIn(b" 400 ", resp)
+                self.assertIn(b"invalid Content-Length", resp)
+                req = ("POST /voice/utterance HTTP/1.1\r\nHost: x\r\n"
+                       f"Authorization: Bearer {token}\r\n"
+                       "Content-Length: -1\r\n\r\n").encode()
+                resp = raw_request_expect_eof(port, req)
+                self.assertIn(b" 400 ", resp)
+
+    def test_sweep_does_not_overwrite_interrupted_claim(self):
+        token = "t" * 32
+        with tempfile.TemporaryDirectory() as tmp:
+            qs = self._load(tmp, token=token)
+            conn = qs.db()
+            now = time.time()
+            job_id = "jobfailed"
+            conn.execute(
+                "INSERT INTO jobs(id, client_job_id, kind, payload, state, attempts, claimed_at, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (job_id, "c1", "task", "{}", "claimed", qs.MAX_ATTEMPTS,
+                 now - qs.LEASE_SECS - 60, now, now))
+            conn.commit()
+            fired = {"n": 0}
+
+            def hook(sql, params):
+                if fired["n"] == 0 and "SET state='failed'" in sql:
+                    fired["n"] += 1
+                    other = qs.db()
+                    other.execute(
+                        "UPDATE jobs SET state='done', result='{\"ok\":1}', updated_at=? WHERE id=?",
+                        (now, job_id))
+                    other.commit()
+                    other.close()
+
+            wrapped = _HookConn(conn, hook)
+            qs.sweep_expired_leases(wrapped)
+            row = conn.execute("SELECT state FROM jobs WHERE id=?", (job_id,)).fetchone()
+            self.assertEqual(fired["n"], 1)
+            self.assertEqual(row["state"], "done")
+            conn.close()
+
+    def test_sweep_skips_reclaimed_lease(self):
+        token = "t" * 32
+        with tempfile.TemporaryDirectory() as tmp:
+            qs = self._load(tmp, token=token)
+            conn = qs.db()
+            now = time.time()
+            job_id = "jobrequeue"
+            # claimed_at is NULL means claimed_at < cutoff is false, so give
+            # it an old timestamp and let the interruption reclaim it fresh.
+            conn.execute(
+                "INSERT INTO jobs(id, client_job_id, kind, payload, state, attempts, claimed_at, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (job_id, "c2", "task", "{}", "claimed", 0,
+                 now - qs.LEASE_SECS - 60, now, now))
+            conn.commit()
+            fresh = now + 10
+            fired = {"n": 0}
+
+            def hook(sql, params):
+                if fired["n"] == 0 and "SET state='queued'" in sql:
+                    fired["n"] += 1
+                    other = qs.db()
+                    other.execute(
+                        "UPDATE jobs SET claimed_at=?, updated_at=? WHERE id=?",
+                        (fresh, fresh, job_id))
+                    other.commit()
+                    other.close()
+
+            qs.sweep_expired_leases(_HookConn(conn, hook))
+            row = conn.execute(
+                "SELECT state, claimed_at FROM jobs WHERE id=?", (job_id,)).fetchone()
+            self.assertEqual(fired["n"], 1)
+            self.assertEqual(row["state"], "claimed")
+            self.assertEqual(row["claimed_at"], fresh)
+            conn.close()
+
+    def test_cancel_race_does_not_cancel_newly_claimed_job(self):
+        token = "t" * 32
+        with tempfile.TemporaryDirectory() as tmp:
+            qs = self._load(tmp, token=token)
+            with running_server(qs.Handler) as port:
+                code, data = http_json(
+                    port, "POST", "/jobs",
+                    {"payload": {"instruction": "x"}}, token=token)
+                job_id = data["job"]["id"]
+                real_db = qs.db
+                db_path = qs.DB_PATH
+                fired = {"n": 0}
+
+                def hooked_db():
+                    inner = real_db()
+
+                    def hook(sql, params):
+                        if fired["n"] == 0 and "SET state='cancelled'" in sql:
+                            fired["n"] += 1
+                            other = sqlite3.connect(db_path, timeout=10)
+                            other.execute(
+                                "UPDATE jobs SET state='claimed', worker='muse', "
+                                "claimed_at=?, attempts=attempts+1, updated_at=? "
+                                "WHERE id=? AND state='queued'",
+                                (time.time(), time.time(), job_id))
+                            other.commit()
+                            other.close()
+
+                    return _HookConn(inner, hook)
+
+                qs.db = hooked_db
+                try:
+                    code, data = http_json(
+                        port, "POST", f"/jobs/{job_id}/cancel", {}, token=token)
+                finally:
+                    qs.db = real_db
+                self.assertEqual(code, 200)
+                self.assertEqual(fired["n"], 1)
+                job = data["job"]
+                self.assertEqual(job["state"], "claimed")
+                self.assertTrue(job["cancel_requested"])
+
 
 class RelayServerTest(unittest.TestCase):
     def _load(self, tmp, token="t" * 32):
@@ -439,6 +591,95 @@ class RelayServerTest(unittest.TestCase):
                 self.assertEqual(len(set(names)), 5)
                 self.assertTrue(all(code in (200, 404) for code, _ in got))
 
+    def test_get_body_does_not_desync_pipeline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            relay = self._load(tmp)
+            with running_server(relay.H) as port:
+                req = (b"GET /health HTTP/1.1\r\nHost: x\r\n"
+                       b"Content-Length: 5\r\n\r\nHELLO"
+                       b"GET /health HTTP/1.1\r\nHost: x\r\n"
+                       b"Connection: close\r\n\r\n")
+                with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+                    sock.sendall(req)
+                    chunks = []
+                    while True:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                resp = b"".join(chunks)
+                self.assertEqual(resp.count(b"HTTP/1.1 200"), 2)
+                self.assertNotIn(b" 400 ", resp)
+
+    def test_chunked_and_negative_length_are_rejected(self):
+        token = "t" * 32
+        with tempfile.TemporaryDirectory() as tmp:
+            relay = self._load(tmp, token=token)
+            with running_server(relay.H) as port:
+                chunked = (b"POST /jobs HTTP/1.1\r\nHost: x\r\n"
+                           b"Authorization: Bearer " + token.encode() + b"\r\n"
+                           b"Transfer-Encoding: chunked\r\n\r\n"
+                           b"5\r\nhello\r\n0\r\n\r\n")
+                resp = raw_request_expect_eof(port, chunked)
+                self.assertIn(b" 400 ", resp)
+                neg = (b"POST /jobs HTTP/1.1\r\nHost: x\r\n"
+                       b"Authorization: Bearer " + token.encode() + b"\r\n"
+                       b"Content-Length: -1\r\n\r\n")
+                resp = raw_request_expect_eof(port, neg)
+                self.assertIn(b" 400 ", resp)
+                neg_get = (b"GET /health HTTP/1.1\r\nHost: x\r\n"
+                           b"Content-Length: -5\r\n\r\n")
+                resp = raw_request_expect_eof(port, neg_get)
+                self.assertIn(b" 400 ", resp)
+
+    def test_setup_token_file_is_mode_600(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            relay = self._load(tmp)
+            os.unlink(relay.TOKEN_FILE)
+            candidate = "a" * 64
+            with running_server(relay.H) as port:
+                code, data = http_json(port, "GET", f"/setup/token/{candidate}")
+                self.assertEqual(code, 200)
+                self.assertTrue(data.get("token_set"))
+            mode = os.stat(relay.TOKEN_FILE).st_mode & 0o777
+            self.assertEqual(oct(mode), "0o600")
+            with open(relay.TOKEN_FILE) as fh:
+                self.assertEqual(fh.read(), candidate + "\n")
+
+    def test_exception_after_begin_releases_write_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            relay = self._load(tmp)
+            real_db = relay.db
+
+            class BoomConn:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                def execute(self, sql, params=()):
+                    if sql.strip().upper().startswith("BEGIN IMMEDIATE"):
+                        self._inner.execute(sql, params)
+                        raise RuntimeError("injected after BEGIN IMMEDIATE")
+                    return self._inner.execute(sql, params)
+
+                def __getattr__(self, name):
+                    return getattr(self._inner, name)
+
+            relay.db = lambda: BoomConn(real_db())
+            try:
+                with running_server(relay.H) as port:
+                    code, _ = http_json(port, "GET", "/token/pending",
+                                        token="t" * 32)
+                    self.assertEqual(code, 500)
+            finally:
+                relay.db = real_db
+            other = sqlite3.connect(relay.DB, timeout=0.5)
+            try:
+                other.execute("BEGIN IMMEDIATE")
+                other.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('probe', '1')")
+                other.commit()
+            finally:
+                other.close()
+
 
 class TokenKeeperRetryTest(unittest.TestCase):
     def _load(self):
@@ -493,6 +734,102 @@ class TokenKeeperRetryTest(unittest.TestCase):
         finally:
             sys.argv = old_argv
         self.assertEqual(attempts, [0, 1, 2])
+
+    def _run_once(self, tk, args):
+        old_argv = sys.argv
+        sys.argv = ["token_keeper.py"] + args
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                tk.main()
+        finally:
+            sys.argv = old_argv
+
+    def test_non_growing_count_stops_minting(self):
+        tk = self._load()
+        tk.TOKEN = "x"
+        tk.stock_level = lambda: 0
+        calls = []
+
+        def fake_top_up(attempt=0):
+            calls.append(attempt)
+            return True, None
+
+        sleeps = []
+        tk.top_up = fake_top_up
+        tk.time.sleep = lambda s: sleeps.append(s)
+        self._run_once(tk, ["--interval", "120", "--target", "2", "--once"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(sleeps, [])
+
+    def test_target_is_clamped_to_capacity(self):
+        tk = self._load()
+        tk.TOKEN = "x"
+        levels = [0, 1, 2, 3, 4, 5, 6]
+
+        def stock():
+            return levels.pop(0) if levels else 6
+
+        tk.stock_level = stock
+        calls = []
+        tk.top_up = lambda attempt=0: (calls.append(attempt) or True, None)
+        sleeps = []
+        tk.time.sleep = lambda s: sleeps.append(s)
+        self._run_once(tk, ["--interval", "120", "--target", "99", "--once"])
+        self.assertEqual(len(calls), tk.MAILBOX_CAPACITY)
+        self.assertEqual(len(sleeps), tk.MAILBOX_CAPACITY - 1)
+        self.assertEqual(tk.MAILBOX_CAPACITY, 5)
+
+
+class InstallServiceTest(unittest.TestCase):
+    def _run(self, proxy):
+        with tempfile.TemporaryDirectory() as tmp:
+            unit_dir = os.path.join(tmp, "etc", "systemd", "system")
+            os.makedirs(unit_dir)
+            fakebin = os.path.join(tmp, "bin")
+            os.makedirs(fakebin)
+            log = os.path.join(tmp, "systemctl.log")
+            stub = os.path.join(fakebin, "systemctl")
+            with open(stub, "w") as fh:
+                fh.write('#!/bin/sh\necho "$@" >> "$SYSTEMCTL_LOG"\nexit 0\n')
+            os.chmod(stub, 0o755)
+            script = os.path.join(tmp, "install-service.sh")
+            with open(os.path.join(ROOT, "install-service.sh")) as src:
+                text = src.read().replace("/etc/systemd/system", unit_dir)
+            with open(script, "w") as dst:
+                dst.write(text)
+            env = {k: v for k, v in os.environ.items()
+                   if k not in ("HTTPS_PROXY", "https_proxy")}
+            env["PATH"] = fakebin + os.pathsep + env.get("PATH", "")
+            env["SYSTEMCTL_LOG"] = log
+            if proxy is not None:
+                env["HTTPS_PROXY"] = proxy
+            proc = subprocess.run(["bash", script], env=env,
+                                  capture_output=True, text=True, timeout=20)
+            unit_path = os.path.join(unit_dir, "voice-queue.service")
+            unit = None
+            if os.path.exists(unit_path):
+                with open(unit_path) as fh:
+                    unit = fh.read()
+            calls = ""
+            if os.path.exists(log):
+                with open(log) as fh:
+                    calls = fh.read()
+            return proc, unit, calls
+
+    def test_missing_proxy_fails_before_writing_unit(self):
+        proc, unit, calls = self._run(None)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("HTTPS_PROXY is not set", proc.stderr)
+        self.assertIsNone(unit)
+        self.assertEqual(calls, "")
+
+    def test_proxy_is_baked_into_unit(self):
+        proc, unit, calls = self._run("http://proxy.example:3128")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIsNotNone(unit)
+        self.assertIn("Environment=HTTPS_PROXY=http://proxy.example:3128", unit)
+        self.assertIn("Environment=https_proxy=http://proxy.example:3128", unit)
+        self.assertIn("restart voice-queue.service", calls)
 
 
 class SetupScriptTest(unittest.TestCase):

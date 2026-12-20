@@ -13,6 +13,7 @@ Live再接続・ナレーション判定・無音監視。
 """
 import argparse
 import os
+import re
 import socket
 import sys
 import threading
@@ -41,6 +42,25 @@ import report
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NUMBER = "09012345678"
+# bluezノード名に含まれるMACをログ/ctrl出力前にマスクする (末尾2オクテットのみ残す)
+_BLUEZ_NODE_MAC_RE = re.compile(
+    r"(bluez_(?:input|output|card)\.)((?:[0-9A-Fa-f]{2}_){5}[0-9A-Fa-f]{2})")
+
+
+def mask_bluez_node_names(obj):
+    if isinstance(obj, str):
+        def _repl(m):
+            parts = m.group(2).replace("_", ":").split(":")
+            masked = ":".join(["XX"] * (len(parts) - 2) + parts[-2:])
+            return m.group(1) + masked.replace(":", "_")
+        return _BLUEZ_NODE_MAC_RE.sub(_repl, obj)
+    if isinstance(obj, tuple):
+        return tuple(mask_bluez_node_names(v) for v in obj)
+    if isinstance(obj, list):
+        return [mask_bluez_node_names(v) for v in obj]
+    if isinstance(obj, dict):
+        return {k: mask_bluez_node_names(v) for k, v in obj.items()}
+    return obj
 MAX_SECONDS = 300
 # 通話中Live再接続の上限。setup実測約1.3秒のため、2回試しても
 # 相手を待たせるのは通常数秒。全体で15秒を超えたら諦めて切断する
@@ -48,6 +68,7 @@ MAX_SECONDS = 300
 LIVE_RECONNECT_MAX = 2
 LIVE_RECONNECT_BUDGET_S = 15.0
 LIVE_RECONNECT_CONNECT_TIMEOUT_S = 10.0
+_EXPECT_UNSET = object()
 # 再接続中に保持する相手音声の上限 (20ms×50=1.0秒)。
 # 旧750フレーム (15秒) は復帰時のflushが長期burstとなり送信/MACを
 # 詰まらせたため、最新1秒だけ残して古いものから捨てる。
@@ -68,6 +89,7 @@ PROMPT = """あなたは電話のテスト通話をしているAIアシスタン
 class Orchestrator:
     # object.__new__(Orchestrator) 経路でも _live_lock が存在するよう既定を置く
     _live_lock = threading.Lock()
+    _narration_lock = threading.RLock()
 
     def __init__(self, dial, prebuffer_ms=500,
                  approved=False, number=NUMBER, prompt=PROMPT,
@@ -171,6 +193,8 @@ class Orchestrator:
         self.live_reconnecting = False
         self._live_lock = threading.Lock()
         self._live_audio_lock = threading.Lock()
+        self._live_reconnect_gen = 0
+        self._narration_lock = threading.RLock()
         self._goaway_reconnecting = False
         self._goaway_pending_disconnect = None
         self.live_disconnects = []
@@ -207,7 +231,7 @@ class Orchestrator:
 
     def log(self, kind, detail=""):
         t = self.now()
-        detail = sanitize(str(detail))
+        detail = sanitize(mask_bluez_node_names(str(detail)))
         self.events.append((t, kind, detail))
         if any(w in kind for w in ("error", "failed", "timeout",
                                    "rejected", "abort", "lost")):
@@ -251,7 +275,7 @@ class Orchestrator:
         self.channel.send(ftype, payload)
 
     def send_ctrl(self, obj):
-        self.channel.send_ctrl(obj)
+        self.channel.send_ctrl(mask_bluez_node_names(obj))
 
     def send_hangup(self):
         self.timing.mark("hangup_sent", self.now())
@@ -277,12 +301,38 @@ class Orchestrator:
     # ---- Pi -> VM ----
     def pi_recv_loop(self):
         def on_close():
-            self.log("pi_link_closed")
-            self.call_ended.set()
-        self.channel.recv_loop(self._on_pi_audio, self.on_ctrl, on_close)
+            try:
+                self.log("pi_link_closed")
+                self.call_ended.set()
+            except Exception as e:
+                self.log("pi_close_callback_error",
+                         f"{type(e).__name__}: {e}")
+
+        def on_audio(payload):
+            try:
+                self._on_pi_audio(payload)
+            except Exception as e:
+                self.log("pi_audio_callback_error",
+                         f"{type(e).__name__}: {e}")
+
+        def on_ctrl(obj):
+            try:
+                self.on_ctrl(obj)
+            except Exception as e:
+                self.log("pi_ctrl_callback_error",
+                         f"{type(e).__name__}: {e}")
+
+        self.channel.recv_loop(on_audio, on_ctrl, on_close)
 
     def _on_pi_audio(self, payload):
-        pcm = self.dec.decode(payload)
+        try:
+            pcm = self.dec.decode(payload)
+        except Exception as e:
+            self.log("pi_decode_error", f"{type(e).__name__}: {e}")
+            return
+        if not pcm:
+            self.log("pi_decode_empty")
+            return
         self.user_frames += 1
         t_now = self.now()
         # フレーム到着統計: 間隔・ジッタ・欠落・バッチ到着
@@ -358,7 +408,8 @@ class Orchestrator:
                 if self.dial_requested:
                     self._on_live_disconnect(
                         f"send_error: {send_err}",
-                        getattr(client, "close_info", None))
+                        getattr(client, "close_info", None),
+                        expect_client=client)
                 break
 
     def release_gate(self, why):
@@ -389,16 +440,28 @@ class Orchestrator:
             self.greeting_fallback.note_user_speech(self.now())
 
     def on_ctrl(self, obj):
+        obj = mask_bluez_node_names(obj)
         # pongは計測専用。詳細はclock_syncイベントに集約しctrlログは省く
         if obj.get("event") == "pong":
             now_wall = time.time()
-            self.clock_sync = clock_offset(
-                obj["vm_send_wall"], obj["pi_recv_wall"],
-                obj["pi_send_wall"], now_wall)
+            required = ("vm_send_wall", "pi_recv_wall", "pi_send_wall")
+            if not all(isinstance(obj.get(k), (int, float))
+                       and not isinstance(obj.get(k), bool)
+                       for k in required):
+                self.log("pong_invalid", {k: obj.get(k) for k in required})
+                return
+            try:
+                offset = clock_offset(
+                    obj["vm_send_wall"], obj["pi_recv_wall"],
+                    obj["pi_send_wall"], now_wall)
+            except Exception as e:
+                self.log("pong_error", f"{type(e).__name__}: {e}")
+                return
+            self.clock_sync = offset
             self.elog.emit("clock_sync", self.clock_sync)
             self.log("clock_sync", self.clock_sync)
             ps = getattr(self, "ping_stats", None)
-            if ps is not None and "vm_send_wall" in obj:
+            if ps is not None:
                 ps.note_pong(obj["vm_send_wall"], now_wall)
             return
         self.log("ctrl", obj)
@@ -471,20 +534,26 @@ class Orchestrator:
             self.log("hangup_send_error", e)
         self.call_ended.set()
 
-    def _on_live_disconnect(self, why, close_info):
+    def _on_live_disconnect(self, why, close_info, expect_client=_EXPECT_UNSET):
         """通話中Live切断: 記録し、再接続を試みる (上限・予算付き)。
 
-        sessionResumption handleがあれば文脈引き継ぎで再開、無ければ
+        expect_client を渡した場合、ロック内で self.live がそのクライアントの
+        ままであることを確認する (goAway差し替え後の旧ループ通知で新セッションを
+        壊さない)。sessionResumption handleがあれば文脈引き継ぎで再開、無ければ
         新規接続+会話要約テキストで引き継ぐ。相手を待たせる上限は
         LIVE_RECONNECT_BUDGET_S。再接続中は相手音声をバッファする。
         """
         with self._live_lock:
+            if expect_client is not _EXPECT_UNSET \
+                    and self.live is not expect_client:
+                return
             if self.call_ended.is_set() or self._ending_requested() \
                     or self.live_reconnecting:
                 return
             if self._goaway_reconnecting:
                 # goAway先回り再接続が進行中: 通常再接続を重ねず委ねる
-                self._goaway_pending_disconnect = (why, close_info)
+                self._goaway_pending_disconnect = (
+                    why, close_info, expect_client)
                 return
             old = self.live
             handle = getattr(old, "resumption_handle", None)
@@ -507,7 +576,10 @@ class Orchestrator:
             exhausted = self.live_reconnects >= LIVE_RECONNECT_MAX
             if not exhausted:
                 # 判定とセットをロック内で一体化 (音声/recvスレッドの
-                # 同時突入による再接続2本を防ぐ)
+                # 同時突入による再接続2本を防ぐ)。世代IDで古い再接続の
+                # finallyが新しい再接続のフラグを下ろすのを防ぐ。
+                self._live_reconnect_gen += 1
+                gen = self._live_reconnect_gen
                 self.live_reconnecting = True
         if old is not None:
             try:
@@ -518,7 +590,12 @@ class Orchestrator:
             self._live_lost(f"reconnect_exhausted: {why}")
             return
         threading.Thread(target=self._live_reconnect,
-                         args=(handle,), daemon=True).start()
+                         args=(handle, gen), daemon=True).start()
+
+    def _clear_live_reconnecting(self, gen=None):
+        with self._live_lock:
+            if gen is None or gen == self._live_reconnect_gen:
+                self.live_reconnecting = False
 
     def _close_client_quietly(self, client):
         if client is None:
@@ -549,7 +626,7 @@ class Orchestrator:
         threading.Thread(target=self.live_recv_loop,
                          args=(client,), daemon=True).start()
 
-    def _live_reconnect(self, handle):
+    def _live_reconnect(self, handle, gen=None):
         started = self.now()
         try:
             for attempt in range(1, LIVE_RECONNECT_MAX + 1):
@@ -557,18 +634,28 @@ class Orchestrator:
                     return
                 if self._reconnect_budget_exceeded(started):
                     break
-                self.live_reconnects += 1
+                with self._live_lock:
+                    if self.call_ended.is_set() or self._ending_requested():
+                        return
+                    if gen is not None and gen != self._live_reconnect_gen:
+                        return
+                    self.live_reconnects += 1
                 client, handle = self._reconnect_open_client(
                     attempt, handle, "live_reconnect_failed")
                 if client is None:
                     continue
+                # connect中に終了要求が来ていたら公開せず破棄する
+                if self.call_ended.is_set() or self._ending_requested():
+                    self._close_client_quietly(client)
+                    return
                 # 死んだセッションの状態を持ち越さない:
                 # narration保留/未送信バッファ/再生終了見込みを初期化
-                self.narration_filter = NarrationFilter()
-                self._ai_buf = b""
-                self.ai_batch = []
-                self.echo_mute.ai_playout_end = None
-                self._pre_gate_ai_suppressed = False
+                with self._narration_lock:
+                    self.narration_filter = NarrationFilter()
+                    self._ai_buf = b""
+                    self.ai_batch = []
+                    self.echo_mute.ai_playout_end = None
+                    self._pre_gate_ai_suppressed = False
                 self.log("live_reconnect_state_reset")
                 self._live_send_error_logged = False
                 self.log("live_reconnected",
@@ -580,13 +667,13 @@ class Orchestrator:
                 # 再接続中の相手音声を先に流す。1フレーム20msペースで
                 # 送り、復帰直後のburst/詰まりを防ぐ。self.live の公開は
                 # flush完了後 (公開前の新規フレームはバッファされ順序維持)。
-                buffered, self._live_audio_buffer = \
-                    self._live_audio_buffer, []
+                with self._live_audio_lock:
+                    buffered, self._live_audio_buffer = \
+                        self._live_audio_buffer, []
                 for i, pcm in enumerate(buffered):
-                    if self.call_ended.is_set() or self._ending_requested() \
-                            or (self.live is not None
-                                and self.live is not client):
-                        break
+                    if self.call_ended.is_set() or self._ending_requested():
+                        self._close_client_quietly(client)
+                        return
                     try:
                         client.send_audio(pcm)
                         self._last_live_audio_at = self.now()
@@ -594,20 +681,33 @@ class Orchestrator:
                         break
                     if i < len(buffered) - 1:
                         time.sleep(FRAME_DURATION_S)
-                with self._live_audio_lock:
-                    leftover, self._live_audio_buffer = \
-                        self._live_audio_buffer, []
-                    for pcm in leftover:
-                        if self.call_ended.is_set() or \
-                                self._ending_requested():
-                            break
-                        try:
-                            client.send_audio(pcm)
-                            self._last_live_audio_at = self.now()
-                        except Exception:
-                            break
-                    self.live = client
-                    self.live_reconnecting = False
+                rejected = False
+                # ロック順序は _live_lock -> _live_audio_lock に固定
+                with self._live_lock:
+                    if self.call_ended.is_set() or self._ending_requested() \
+                            or (gen is not None
+                                and gen != self._live_reconnect_gen):
+                        rejected = True
+                    else:
+                        with self._live_audio_lock:
+                            leftover, self._live_audio_buffer = \
+                                self._live_audio_buffer, []
+                            for pcm in leftover:
+                                if self.call_ended.is_set() or \
+                                        self._ending_requested():
+                                    rejected = True
+                                    break
+                                try:
+                                    client.send_audio(pcm)
+                                    self._last_live_audio_at = self.now()
+                                except Exception:
+                                    break
+                            if not rejected:
+                                self.live = client
+                                self.live_reconnecting = False
+                if rejected:
+                    self._close_client_quietly(client)
+                    return
                 # 続きを促す。ただし応答前 (ゲート解放前) は促し自体が
                 # 呼出音への発話を引き起こすため送らない (job=10)。
                 # handle再開なら文脈は残り、新規接続でも台本が名乗り
@@ -634,12 +734,15 @@ class Orchestrator:
                     self.log("live_reconnect_context_error", e)
                 # 新recvループが即エラーになっても次の再接続を
                 # 受け付けられるよう、成功処理を終えてから下ろす
-                self.live_reconnecting = False
+                self._clear_live_reconnecting(gen)
                 self._start_live_recv(client)
                 return
             self._live_lost("reconnect_failed")
+        except Exception as e:
+            self.log("live_reconnect_error", f"{type(e).__name__}: {e}")
+            self._live_lost(f"reconnect_error: {type(e).__name__}")
         finally:
-            self.live_reconnecting = False
+            self._clear_live_reconnecting(gen)
 
     def _context_handoff_text(self):
         lines = [f"{who}: {text}" for _t, who, text in self.transcripts]
@@ -709,11 +812,10 @@ class Orchestrator:
         with self._live_lock:
             if self.live_reconnecting or self._goaway_reconnecting:
                 return
-            self._goaway_reconnecting = True
             old = self.live
             if old is None:
-                self._goaway_reconnecting = False
                 return
+            self._goaway_reconnecting = True
             handle = getattr(old, "resumption_handle", None)
             self.log("live_goaway_reconnect", str(detail)[:200])
             self.elog.emit("live_goaway_reconnect",
@@ -754,13 +856,13 @@ class Orchestrator:
                                 and self.live is old)
                     if replaced:
                         self.live = client
-                        self._goaway_reconnecting = False
                 if not replaced:
                     # 別経路で置換済み: 新クライアントを捨てる
                     self._close_client_quietly(client)
                     return
                 # 新セッションでは旧ターンの抑制状態を持ち越さない
-                self._pre_gate_ai_suppressed = False
+                with self._narration_lock:
+                    self._pre_gate_ai_suppressed = False
                 # 旧セッションは差し替え後に best-effort で閉じる
                 self._close_client_quietly(old)
                 self.log("live_goaway_reconnected",
@@ -788,6 +890,10 @@ class Orchestrator:
                 self._on_live_disconnect(*pending)
 
     def _play_ai_pcm(self, pcm16):
+        with self._narration_lock:
+            return self._play_ai_pcm_locked(pcm16)
+
+    def _play_ai_pcm_locked(self, pcm16):
         """判定済み (正当) なAI音声をPiへ送る。送信失敗でFalse。
 
         応答前 (ゲート解放前) と、応答前に始まった抑制中ターンは
@@ -821,14 +927,15 @@ class Orchestrator:
         return True
 
     def _flush_ai_batch(self):
-        if self.ai_batch:
-            try:
-                self.send_batch(self.ai_batch)
-            except Exception as e:
-                self.log("pi_send_error", e)
-                return False
-            self.ai_batch = []
-        return True
+        with self._narration_lock:
+            if self.ai_batch:
+                try:
+                    self.send_batch(self.ai_batch)
+                except Exception as e:
+                    self.log("pi_send_error", e)
+                    return False
+                self.ai_batch = []
+            return True
 
     # ---- Live -> Pi ----
     def live_recv_loop(self, client=None):
@@ -847,7 +954,8 @@ class Orchestrator:
                 if self.dial_requested:
                     if self.live is not client:
                         return
-                    self._on_live_disconnect(f"recv_error: {e}", close)
+                    self._on_live_disconnect(f"recv_error: {e}", close,
+                                             expect_client=client)
                 else:
                     self.log("live_recv_error", f"{e} close={close}")
                 return
@@ -856,7 +964,8 @@ class Orchestrator:
                 if self.dial_requested:
                     if self.live is not client:
                         return
-                    self._on_live_disconnect(f"closed: {close}", close)
+                    self._on_live_disconnect(f"closed: {close}", close,
+                                             expect_client=client)
                 else:
                     self.log("live_closed", close)
                 return
@@ -892,91 +1001,109 @@ class Orchestrator:
                                {"kinds": unknown,
                                 "detail": sanitize(str(msg))[:500]})
             pcm24, transcript, done = parse_server_message(msg)
-            if transcript:
-                who = "user" if transcript[0] == "inputTranscription" else "ai"
-                if who == "ai" and (not self.gate_released
-                                    or self._pre_gate_ai_suppressed):
-                    # 応答前に始まったAI発話: 相手へ届いていないので
-                    # 会話記録・段階判定 (用件到達等) に入れない
-                    if not self._pre_gate_ai_suppressed:
-                        self._pre_gate_ai_suppressed = True
-                        self.log("pre_gate_ai_suppressed_start")
-                    self.log("transcript_suppressed_pre_gate",
-                             transcript[1])
-                    transcript = None
-                else:
-                    self.transcripts.append(
-                        (self.now(), who, transcript[1]))
-                    self.log("transcript", f"{who}: {transcript[1]}")
-            if transcript:
-                if self.stage_tracker.feed(who, transcript[1],
-                                           self.now()):
-                    self.log("conversation_stage",
-                             self.stage_tracker.stage)
-                    self.elog.emit("conversation_stage",
-                                   self.stage_tracker.summary())
-                if who == "user" and transcript[1].strip():
-                    self.release_gate("input_transcription")
-                    self.silence.note_user_speech(self.now())
-                    self.greeting_fallback.note_user_speech(self.now())
-                elif who == "ai" and self.gate_released:
-                    # 待機ナレーション判定。解放分があれば再生する
+            with self._narration_lock:
+                if transcript:
+                    who = "user" if transcript[0] == "inputTranscription" else "ai"
+                    if who == "ai" and (not self.gate_released
+                                        or self._pre_gate_ai_suppressed):
+                        # 応答前に始まったAI発話: 相手へ届いていないので
+                        # 会話記録・段階判定 (用件到達等) に入れない
+                        if not self._pre_gate_ai_suppressed:
+                            self._pre_gate_ai_suppressed = True
+                            self.log("pre_gate_ai_suppressed_start")
+                        self.log("transcript_suppressed_pre_gate",
+                                 transcript[1])
+                        transcript = None
+                    else:
+                        self.transcripts.append(
+                            (self.now(), who, transcript[1]))
+                        self.log("transcript", f"{who}: {transcript[1]}")
+                if transcript:
+                    if self.stage_tracker.feed(who, transcript[1],
+                                               self.now()):
+                        self.log("conversation_stage",
+                                 self.stage_tracker.stage)
+                        self.elog.emit("conversation_stage",
+                                       self.stage_tracker.summary())
+                    if who == "user" and transcript[1].strip():
+                        self.release_gate("input_transcription")
+                        self.silence.note_user_speech(self.now())
+                        self.greeting_fallback.note_user_speech(self.now())
+                    elif who == "ai" and self.gate_released:
+                        # 待機ナレーション判定。解放分があれば再生する
+                        dropped_before = self.narration_filter.dropped_turns
+                        for pcm16 in self.narration_filter.feed_transcript(
+                                transcript[1], self.now()):
+                            if not self._play_ai_pcm(pcm16):
+                                return
+                        if self.narration_filter.dropped_turns > dropped_before:
+                            self.log("narration_dropped",
+                                     self.narration_filter.last_drop_text)
+                sc = msg.get("serverContent") or {}
+                if sc.get("interrupted"):
+                    self.log("interrupted")
+                if pcm24:
+                    pcm16 = resample_24k_to_16k(pcm24)
+                    if not self.gate_released or \
+                            self._pre_gate_ai_suppressed:
+                        if not self._pre_gate_ai_suppressed:
+                            self._pre_gate_ai_suppressed = True
+                            self.log("pre_gate_ai_suppressed_start")
+                        self.gate_discarded += len(pcm16)
+                        pcm24 = None
+                    else:
+                        # ターン冒頭は文字起こし判定まで保留し、待機
+                        # ナレーションなら相手へ送らない (job=5対策)
+                        dropped_before = self.narration_filter.dropped_turns
+                        for out in self.narration_filter.feed_audio(
+                                pcm16, self.now()):
+                            if not self._play_ai_pcm(out):
+                                return
+                        if self.narration_filter.dropped_turns > dropped_before:
+                            self.log("narration_dropped",
+                                     self.narration_filter.last_drop_text)
+                if done and self._pre_gate_ai_suppressed:
+                    self._pre_gate_ai_suppressed = False
+                    self.pre_gate_ai_discarded_turns += 1
+                    self.log("pre_gate_ai_turn_discarded",
+                             f"turns={self.pre_gate_ai_discarded_turns} "
+                             f"bytes={self.gate_discarded}")
+                    self.elog.emit("pre_gate_ai_turn_discarded", {
+                        "turns": self.pre_gate_ai_discarded_turns,
+                        "gate_discarded_bytes": self.gate_discarded})
+                elif done:
                     dropped_before = self.narration_filter.dropped_turns
-                    for pcm16 in self.narration_filter.feed_transcript(
-                            transcript[1], self.now()):
-                        if not self._play_ai_pcm(pcm16):
-                            return
-                    if self.narration_filter.dropped_turns > dropped_before:
-                        self.log("narration_dropped",
-                                 self.narration_filter.last_drop_text)
-            sc = msg.get("serverContent") or {}
-            if sc.get("interrupted"):
-                self.log("interrupted")
-            if pcm24:
-                pcm16 = resample_24k_to_16k(pcm24)
-                if not self.gate_released or \
-                        self._pre_gate_ai_suppressed:
-                    if not self._pre_gate_ai_suppressed:
-                        self._pre_gate_ai_suppressed = True
-                        self.log("pre_gate_ai_suppressed_start")
-                    self.gate_discarded += len(pcm16)
-                    pcm24 = None
-                else:
-                    # ターン冒頭は文字起こし判定まで保留し、待機
-                    # ナレーションなら相手へ送らない (job=5対策)
-                    dropped_before = self.narration_filter.dropped_turns
-                    for out in self.narration_filter.feed_audio(
-                            pcm16, self.now()):
+                    released = self.narration_filter.turn_complete(self.now())
+                    for out in released:
                         if not self._play_ai_pcm(out):
                             return
                     if self.narration_filter.dropped_turns > dropped_before:
                         self.log("narration_dropped",
                                  self.narration_filter.last_drop_text)
-            if done and self._pre_gate_ai_suppressed:
-                self._pre_gate_ai_suppressed = False
-                self.pre_gate_ai_discarded_turns += 1
-                self.log("pre_gate_ai_turn_discarded",
-                         f"turns={self.pre_gate_ai_discarded_turns} "
-                         f"bytes={self.gate_discarded}")
-                self.elog.emit("pre_gate_ai_turn_discarded", {
-                    "turns": self.pre_gate_ai_discarded_turns,
-                    "gate_discarded_bytes": self.gate_discarded})
-            elif done:
-                dropped_before = self.narration_filter.dropped_turns
-                released = self.narration_filter.turn_complete(self.now())
-                for out in released:
-                    if not self._play_ai_pcm(out):
+                    if not self._flush_ai_batch():
                         return
-                if self.narration_filter.dropped_turns > dropped_before:
-                    self.log("narration_dropped",
-                             self.narration_filter.last_drop_text)
-                if not self._flush_ai_batch():
-                    return
-                # 破棄したナレーションのターンは無音監視を数え直さない
-                if self.narration_filter.dropped_turns == dropped_before:
-                    self.silence.note_ai_turn_done(self.now())
-                self.turn_tracker.note_turn_complete(self.now())
-                self.log("turn_complete")
+                    # 破棄したナレーションのターンは無音監視を数え直さない
+                    if self.narration_filter.dropped_turns == dropped_before:
+                        self.silence.note_ai_turn_done(self.now())
+                    self.turn_tracker.note_turn_complete(self.now())
+                    self.log("turn_complete")
+
+    def _close_conn_idempotent(self):
+        channel = getattr(self, "channel", None)
+        objs = [getattr(self, "conn", None),
+                getattr(channel, "sock", None)]
+        seen = set()
+        for obj in objs:
+            if obj is None or id(obj) in seen:
+                continue
+            seen.add(id(obj))
+            try:
+                obj.close()
+            except Exception:
+                pass
+        self.conn = None
+        if channel is not None:
+            channel.sock = None
 
     def run(self):
         try:
@@ -987,7 +1114,15 @@ class Orchestrator:
                 self.failure_reason = f"orchestrator_error:{type(e).__name__}"
             return 1
         finally:
+            ev = getattr(self, "call_ended", None)
+            if ev is not None:
+                ev.set()
+            self._close_conn_idempotent()
             self.write_summary()
+            try:
+                self.elog.close()
+            except Exception:
+                pass
 
     def _run(self):
         # bridgeはPi上のsystemd user service常駐 (SSHセッション独立)。
@@ -1116,8 +1251,9 @@ class Orchestrator:
                 self.send_hangup()
                 break
             # 待機ナレーション判定のタイムアウト解放 (fail-open)
-            for out in self.narration_filter.update(self.now()):
-                self._play_ai_pcm(out)
+            with self._narration_lock:
+                for out in self.narration_filter.update(self.now()):
+                    self._play_ai_pcm(out)
             # 名乗り認識失敗で止まっていたら挨拶へ進ませる
             if self.greeting_fallback.update(self.now()):
                 self.log("fallback_greeting",

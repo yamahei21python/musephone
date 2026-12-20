@@ -6,6 +6,7 @@ pi_bridge.Bridge.on_ctrl の cmd=="precheck" から呼ばれる。
 BTリセット自体は bt_control.BtControl (再利用モジュール) 経由で実行する。
 """
 from bt_control import BtControl
+from bt import mask_bluez as _mask_bluez_fallback
 import android
 
 
@@ -30,6 +31,7 @@ def run_precheck(bridge, deps):
     recover_controller = deps["recover_controller"]
     nodes_cls = deps["BluezNodes"]
     log = deps["log"]
+    mask = deps.get("mask_bluez") or _mask_bluez_fallback
     bridge.timing.mark("precheck_start", bridge.now())
     sink, source, seen, card_id = bluez_nodes()
     state = call_state()
@@ -48,6 +50,7 @@ def run_precheck(bridge, deps):
             get_nodes=bluez_nodes, get_profile=card_profile,
             recover=recover_controller,
             resetter_cls=resetter_cls).reset(card_id, sink, source)
+        reset = mask(reset)
         log("precheck bt_reset:", reset)
         bridge.elog.emit("bt_reset", reset)
         sink, source, seen, card_id = bluez_nodes()
@@ -70,8 +73,8 @@ def run_precheck(bridge, deps):
               "card_present": card_id is not None,
               "card_profile": profile,
               "call_state": state,
-              "nodes": seen,
-              "bt_reset": reset,
+              "nodes": mask(seen),
+              "bt_reset": mask(reset),
               "residual_nodes": has_sco_nodes(sink, source)}
     result["ok"] = bool(result["bt_connected"]
                         and result["card_present"]

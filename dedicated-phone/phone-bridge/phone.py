@@ -23,9 +23,12 @@ Examples:
   phone.py end
 """
 import argparse
+import contextlib
+import fcntl
 import json
 import os
 import sys
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -83,27 +86,60 @@ def load_state():
 
 
 def save_state(st):
-    STATE.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+    """Write state atomically: temp file in the same dir, then os.replace."""
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(st, ensure_ascii=False).encode("utf-8")
+    fd, tmp = tempfile.mkstemp(prefix=".state.", suffix=".tmp",
+                               dir=str(STATE.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, str(STATE))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+@contextlib.contextmanager
+def state_locked():
+    """Exclusive advisory lock around state.json read-modify-write."""
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = str(STATE) + ".lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def guard(action_name):
     """F13: enforce action cap + deadline for an active task session."""
-    st = load_state()
-    if not st.get("active"):
-        raise SystemExit("no active task session; run `phone.py begin` first")
-    if time.time() > st["deadline"]:
-        st["active"] = False
+    with state_locked():
+        st = load_state()
+        if not st.get("active"):
+            raise SystemExit("no active task session; run `phone.py begin` first")
+        if time.time() > st["deadline"]:
+            st["active"] = False
+            save_state(st)
+            log_event({"event": "auto_stop", "reason": "deadline", "during": action_name})
+            raise SystemExit("AUTO-STOP: task time limit exceeded")
+        if st["actions"] >= st["max_actions"]:
+            st["active"] = False
+            save_state(st)
+            log_event({"event": "auto_stop", "reason": "max_actions", "during": action_name})
+            raise SystemExit("AUTO-STOP: task action cap exceeded")
+        st["actions"] += 1
         save_state(st)
-        log_event({"event": "auto_stop", "reason": "deadline", "during": action_name})
-        raise SystemExit("AUTO-STOP: task time limit exceeded")
-    if st["actions"] >= st["max_actions"]:
-        st["active"] = False
-        save_state(st)
-        log_event({"event": "auto_stop", "reason": "max_actions", "during": action_name})
-        raise SystemExit("AUTO-STOP: task action cap exceeded")
-    st["actions"] += 1
-    save_state(st)
-    return st
+        return st
 
 
 def _log_adb_event(event, **fields):
@@ -117,9 +153,10 @@ target = AdbTarget(ADB, SERIAL, on_event=_log_adb_event)
 def check_stop_markers(text, where):
     for m in STOP_MARKERS:
         if m in text:
-            st = load_state()
-            st["active"] = False
-            save_state(st)
+            with state_locked():
+                st = load_state()
+                st["active"] = False
+                save_state(st)
             log_event({"event": "auto_stop", "reason": f"stop_marker:{m}", "where": where})
             raise SystemExit(f"AUTO-STOP: unexpected screen marker '{m}' detected in {where}; hand over to user")
 
@@ -132,15 +169,17 @@ def cmd_begin(a):
         "deadline": time.time() + a.max_seconds,
         "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
-    save_state(st)
+    with state_locked():
+        save_state(st)
     log_event({"event": "begin", "max_actions": a.max_actions, "max_seconds": a.max_seconds})
     print(f"task session started (max {a.max_actions} actions / {a.max_seconds}s)")
 
 
 def cmd_end(a):
-    st = load_state()
-    st["active"] = False
-    save_state(st)
+    with state_locked():
+        st = load_state()
+        st["active"] = False
+        save_state(st)
     log_event({"event": "end", "actions_used": st.get("actions", 0)})
     print(f"task session ended ({st.get('actions', 0)} actions used)")
 

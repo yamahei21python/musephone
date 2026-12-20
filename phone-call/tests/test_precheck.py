@@ -166,6 +166,33 @@ class TestRunPrecheck(unittest.TestCase):
         self.assertEqual(result["call_state"], 2)
         self.assertEqual(result["card_profile"], "headset-head-unit")
 
+    def test_bluez_mac_masked_in_outputs(self):
+        import json
+        deps, state, logs, resets = make_deps()
+        state["profile"] = "audio-gateway"
+        raw = "3C_38_F4_16_85_69"
+        sink = f"bluez_output.{raw}.1"
+        source = f"bluez_input.{raw}.0"
+        deps["bluez_nodes"] = lambda: (
+            sink, source, [(sink, "Audio/Sink", "audio-gateway")], "card1")
+
+        class MaskResetter:
+            def __init__(self, *a, **kw):
+                pass
+
+            def reset(self, card_id, s, src):
+                return {"residual_before": False, "action": "bt_reconnect",
+                        "ok": True, "sink": s, "source": src}
+        deps["BtResetter"] = MaskResetter
+        bridge = FakeBridge()
+        run_precheck(bridge, deps)
+        dump = json.dumps(
+            [bridge.link.ctrl, bridge.elog.events,
+             [[str(x) for x in line] for line in logs]],
+            ensure_ascii=False, default=str)
+        self.assertNotIn(raw, dump)
+        self.assertIn("XX_XX_XX_XX_85_69", dump)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,6 +10,8 @@ import os
 import re
 import subprocess
 
+from event_log import mask_phone_uuid
+
 
 def parse_proc_stat_cpu(text):
     """'/proc/stat' の cpu 行 -> (busy, total) jiffies。"""
@@ -103,8 +105,9 @@ _EPOCH_S_MIN = 10 ** 9
 _EPOCH_MS_MIN = 10 ** 12
 _MAX_CALL_S = 24 * 3600
 _REL_MAX_S = 3600
-_MAC_RE = re.compile(r"(?i)(?<![0-9a-f])([0-9a-f]{2}(?::[0-9a-f]{2}){5})(?![0-9a-f])")
-_PHONE_RE = re.compile(r"(?<![\d+])0\d{9,10}(?!\d)")
+_MAC_RE = re.compile(
+    r"(?i)(?<![0-9a-f])([0-9a-f]{2}([:_])[0-9a-f]{2}"
+    r"(?:\2[0-9a-f]{2}){4})(?![0-9a-f])")
 
 
 def _mask_mac(text):
@@ -115,8 +118,8 @@ def _mask_mac(text):
 
 
 def _mask_text(text):
-    return _PHONE_RE.sub(lambda m: "***" + m.group()[-4:],
-                         _mask_mac(text))
+    # 区切り/国際電話とUUIDは event_log と共有、MAC は専用マスク
+    return mask_phone_uuid(_mask_mac(text))
 
 
 def _mask_tree(obj):
