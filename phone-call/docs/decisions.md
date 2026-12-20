@@ -406,3 +406,18 @@ LINE発信経路の誤発信防止・放置通話防止・watchdog/終了検知�
 - 実機未検証は `docs/audit-round8.md` の U1〜U16 を正本とする（U9 `state.json` flock 実 FS、U10 `AdbTarget` 再接続、U11 `resolve_adb`、U12 token 権限、U13 client PTT、U14 SQLite 並行、U15 PII マスク実ログ、U16 ping/`ss -ti` を含む）。全項目「実機未検証」。
 - 残ハザード: queue payload `instruction` と `gemini_live.build_system_prompt` の対応（未変更）、round7 の構造改革候補（Live 状態機械、AudioProcessManager、サニタイザ単一化、SQLite contextmanager、HTTP ボディ境界共通化）。
 - 出典: `docs/audit-round6.md`、`docs/audit-round7.md`、`docs/audit-round8.md`、`.github/workflows/test.yml`、`scripts/test_all.sh`、`scripts/check_secrets.sh`、`musephone/common/`、`phone-call/*.py`、`voice-conversation/voice-system/`、`dedicated-phone/phone-bridge/`。
+
+## 23. CONNECTプロキシポートの分離 (2026-12-21)
+
+- 回帰: 共通層集約後、`musephone/common/tunnel.py` の `connect_direct()` が
+  `HTTPS_PROXY` のURLポートをそのまま使うようになり、egress用3128へ
+  CONNECTして `direct_connect_failed` でdry-runが失敗した (実機3回再現)。
+  forwarder側は3130明示指定のため影響なし。Gemini Liveは3128が正しいため
+  `HTTPS_PROXY` 自体の書き換えは不適切。
+- 修正: `connect_direct()` はURLからホストと認証情報だけを使い、ポートは
+  `tailscale_proxy_port()` (既定3130、`MUSEPHONE_PROXY_PORT` で上書き可、
+  不正値はRuntimeError) を使う。URLポート表記自体が壊れている場合は従来
+  どおりエラー。`open_tunnel()` の既定は汎用のまま (forwarderは3130明示)。
+- 出典: `musephone/common/tunnel.py` (`connect_direct` / `tailscale_proxy_port`)、
+  `musephone/common/tests/test_tunnel.py` (`TailscaleProxyPortTest`)、
+  `phone-call/musephone.env.example`、`phone-call/README.md`。

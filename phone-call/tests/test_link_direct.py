@@ -41,7 +41,8 @@ class TestConnectDirect(unittest.TestCase):
                                   return_value=sock) as cc:
             s = link_direct.connect_direct("100.64.0.1", 19001, timeout=7)
         self.assertIs(s, sock)
-        cc.assert_called_once_with(("proxy.local", 8080), timeout=7)
+        # URL のポート (egress 用の想定) は使わず Tailscale 用 3130 へ接続する
+        cc.assert_called_once_with(("proxy.local", 3130), timeout=7)
         sent = sock.sent[0].decode()
         self.assertIn("CONNECT 100.64.0.1:19001 HTTP/1.1", sent)
         self.assertIn("Host: 100.64.0.1:19001", sent)

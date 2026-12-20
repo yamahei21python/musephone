@@ -165,7 +165,10 @@ LINEテストで約195秒間 Pi→VM が実質停止し一括流入する停滞�
 4. サーバ側で環境変数を設定する:
    - `GEMINI_API_KEY`: Gemini APIキー
    - `HTTPS_PROXY`: VM→Pi直結TCP（`link_direct.py`）が必須で読むruntimeプロキシURL
-     （`https_proxy` でも可。URLのport、未指定時は3130へCONNECT）。`gemini_live.py` も参照
+     （`https_proxy` でも可。ホストと認証情報だけを使い、CONNECT先ポートは
+     Tailscale用の3130。URLのportはegress用3128のことがあり使わない）。
+     `gemini_live.py` はegress用としてそのまま参照
+   - `MUSEPHONE_PROXY_PORT`: Tailscale用CONNECTプロキシポートの上書き（任意。既定3130）
    - `MUSEPHONE_PI_HOST`: Piの到達可能アドレス
    - `MUSEPHONE_PI_USER`: PiのSSHユーザー名（token取得用）
    - `MUSEPHONE_SSH_KEY`: Pi接続SSHの秘密鍵パス（任意。既定 `~/.ssh/id_ed25519`）

@@ -11,14 +11,16 @@ from musephone.common import tunnel
 def _clear_proxy():
     return mock.patch.dict(
         os.environ,
-        {"HTTPS_PROXY": "", "https_proxy": ""},
+        {"HTTPS_PROXY": "", "https_proxy": "",
+         tunnel.PROXY_PORT_ENV: ""},
         clear=False)
 
 
-def _set_proxy(url):
+def _set_proxy(url, proxy_port_env=""):
     return mock.patch.dict(
         os.environ,
-        {"HTTPS_PROXY": url, "https_proxy": ""},
+        {"HTTPS_PROXY": url, "https_proxy": "",
+         tunnel.PROXY_PORT_ENV: proxy_port_env},
         clear=False)
 
 
@@ -235,6 +237,45 @@ class ConnectDirectTest(unittest.TestCase):
             with self.assertRaises(RuntimeError) as cm:
                 tunnel.connect_direct()
         self.assertEqual(str(cm.exception), tunnel._MISSING_PROXY_MSG)
+
+
+class TailscaleProxyPortTest(unittest.TestCase):
+    """HTTPS_PROXY の egress ポート (3128) ではなく 3130 へ CONNECT する。"""
+
+    def _connect(self, url, proxy_port_env=""):
+        fake = _FakeSock([b"HTTP/1.1 200 Connection established\r\n\r\n"])
+        with _set_proxy(url, proxy_port_env):
+            with mock.patch.object(
+                    tunnel.socket, "create_connection",
+                    return_value=fake) as conn:
+                sock = tunnel.connect_direct("10.0.0.2", 19001)
+        self.assertIs(sock, fake)
+        return conn
+
+    def test_egress_port_in_url_is_ignored(self):
+        conn = self._connect("http://127.0.0.1:3128")
+        conn.assert_called_once_with(
+            ("127.0.0.1", tunnel.DEFAULT_PROXY_PORT), timeout=30)
+
+    def test_env_override_takes_priority_over_url_port(self):
+        conn = self._connect("http://127.0.0.1:3128", "4444")
+        conn.assert_called_once_with(("127.0.0.1", 4444), timeout=30)
+
+    def test_empty_env_uses_default(self):
+        with _set_proxy("http://127.0.0.1:3128", "  "):
+            self.assertEqual(tunnel.tailscale_proxy_port(),
+                             tunnel.DEFAULT_PROXY_PORT)
+
+    def test_invalid_env_raises_without_connecting(self):
+        for raw in ("abc", "0", "-1", "70000", "31.30"):
+            with self.subTest(raw=raw):
+                with _set_proxy("http://127.0.0.1:3128", raw):
+                    with mock.patch.object(
+                            tunnel.socket, "create_connection") as conn:
+                        with self.assertRaises(RuntimeError) as cm:
+                            tunnel.connect_direct("10.0.0.2", 19001)
+                self.assertIn(tunnel.PROXY_PORT_ENV, str(cm.exception))
+                conn.assert_not_called()
 
 
 class HandshakeErrorCleanupTest(unittest.TestCase):

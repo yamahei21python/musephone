@@ -3,6 +3,9 @@
 VMはtailnetに直接参加しておらず、到達経路はruntimeプロキシの
 HTTP CONNECT (port 3130 = Tailscale) のみ。UDP/ICMPは通らない
 (2026-12-20実測・docs/devices/tailscale.md)。
+HTTPS_PROXY のポートは egress 用 (3128) を指すことがあるため、
+connect_direct は URL のポートを使わず、ホストと認証情報だけを借りて
+Tailscale 用ポート (既定 3130、MUSEPHONE_PROXY_PORT で上書き可) へ接続する。
 現行SSH逆転送は CONNECT -> SSHチャネル -> 逆転送TCP と二重包装で、
 直結は CONNECT -> PiのTCPリスナ と1枚少ない。
 プロキシ認証情報は環境変数から読むだけで保存・ログ出力しない。
@@ -17,6 +20,7 @@ import urllib.parse
 
 PI_HOST = os.environ.get("MUSEPHONE_PI_HOST", "100.64.0.1")
 DEFAULT_PROXY_PORT = 3130
+PROXY_PORT_ENV = "MUSEPHONE_PROXY_PORT"
 
 _MISSING_PROXY_MSG = (
     "HTTPS_PROXY が未設定: CONNECTプロキシURL "
@@ -62,6 +66,27 @@ def _proxy_url():
     return u
 
 
+def tailscale_proxy_port():
+    """Tailscale到達用CONNECTプロキシのポートを返す。
+
+    HTTPS_PROXY のポートは egress 用 (3128) のことがあり、tailnet へは
+    届かないため使わない。既定は DEFAULT_PROXY_PORT (3130)、
+    MUSEPHONE_PROXY_PORT で上書きできる。不正値は RuntimeError。
+    """
+    raw = os.environ.get(PROXY_PORT_ENV)
+    if raw is None or not raw.strip():
+        return DEFAULT_PROXY_PORT
+    try:
+        port = int(raw.strip(), 10)
+    except ValueError as e:
+        raise RuntimeError(
+            f"{PROXY_PORT_ENV} が不正: 1〜65535 の整数を指定すること") from e
+    if not 1 <= port <= 65535:
+        raise RuntimeError(
+            f"{PROXY_PORT_ENV} が不正: 1〜65535 の整数を指定すること")
+    return port
+
+
 def proxy_endpoint(proxy_port=None, *, error_cls=RuntimeError,
                    missing_msg=_MISSING_PROXY_MSG, bad_host_msg=None,
                    unquote=True):
@@ -99,13 +124,20 @@ def proxy_endpoint(proxy_port=None, *, error_cls=RuntimeError,
 
 
 def connect_direct(host=PI_HOST, port=19001, timeout=30):
-    """プロキシCONNECT経由で host:port へTCP接続し socket を返す。"""
+    """プロキシCONNECT経由で host:port へTCP接続し socket を返す。
+
+    HTTPS_PROXY からはホストと認証情報だけを使い、ポートは
+    tailscale_proxy_port() (既定 3130) を使う。URL のポートは
+    egress 用 (3128) のことがあり tailnet へ届かないため。
+    URL のポート表記自体が壊れている場合は従来どおりエラーにする。
+    """
     u = _proxy_url()
     try:
-        proxy_port = u.port or DEFAULT_PROXY_PORT
+        _ = u.port
     except ValueError as e:
         raise RuntimeError(
             f"HTTPS_PROXY のポートが不正: {redact_proxy_url(u.geturl())}") from e
+    proxy_port = tailscale_proxy_port()
     s = socket.create_connection((u.hostname, proxy_port), timeout=timeout)
     lines = [f"CONNECT {host}:{port} HTTP/1.1", f"Host: {host}:{port}"]
     if u.username:
