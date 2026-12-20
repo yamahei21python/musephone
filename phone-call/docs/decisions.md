@@ -1,0 +1,240 @@
+# 決定事項・実測根拠一覧 (phone-call)
+
+コード内コメント・docstring・テストに散在する裁定理由と実測値を集約した。コード読解前の索引として使う。日付は特記なき限り 2026-12-20。数値は当時の実測・推定であり、コードの現行定数とズレがある箇所は §12 に明記。
+
+## 1. 回線・帯域
+
+- Pi回線は povo テザリングで 128kbps 制限の可能性。USBテザリングのみ使用 (wlan0切断でBT干渉回避)。実効約60kbps・RTT約330msが上限。
+- PCM直送不可: 16kHz/16bit mono = 256kbps (上りだけで超過)。Gemini Live の入出力 (16kHz in / 24kHz out) もそのままでは流せない。
+- 採用: Pi⇔VM間は Opus mono 16kbps、20msフレーム(320サンプル)、100msバッチ(5フレーム連結)、プリバッファ500ms。当初24kbps→povo実効約60kbpsの実測で16kbpsへ (SCO 8kHzに十分)。
+- フレーム小分け送信はSSH/TCPオーバーヘッドで双方向合計が128kbpsを超え実時間に追いつかなかった (ジッタ実測) → 5フレーム連結で解消。
+- トランスポートは TCP (12byteヘッダ: magic/ver/type/seq/ts、長さプレフィックス)。当初UDP想定だったがVM環境でUDP送信禁止を実測 (PermissionError)。受信側で300ms超の古いフレームを破棄。24kbpsではTCP再送遅延も限定的と判断。
+- コーデックは libopus ctypes (VM/Pi共通、追加導入不要)。無い環境向けに PcmMockCodec 差し替え可 (帯域超過のため本番不可)。
+- apt等の大型ダウンロードは回線が速い時間帯に実施。adb単体インストールでも数分以上かかる低速状態を実測。
+
+## 2. 音声経路・BT/SCO
+
+- Androidは通常アプリに通話音声を渡さないため、Androidを Audio Gateway (AG)、Piを Bluetooth HFP Hands-Free (HF) ヘッドセット役にして SCO音声を取得。PipeWire/WirePlumber、bluez5.roles既定に hfp_hf 含む、hfphsp-backend既定 native。ATコマンドは最小限、発信・切断・DTMFはADB。
+- 音声が取れない場合の次候補: `bluez5.hfphsp-backend = ofono` + ofono。
+- `seat-monitoring` 無効化 (50-bluez-no-seat.conf) でヘッドレスでも bluez monitor 起動。
+- precheckの順序: go_home → bluezノード/call_state取得 → 状態0なら毎回BT完全切断→Xperia発再接続 (BtResetter) → 必要ならプロファイルを audio-gateway へ → 検証。
+- BtResetter の理由: eSCO二重セットアップ競合 (bluez#2987等) はACLを切るまで回復せず、残存ノードが無くてもSCOが開かない (store-call-3: クリーン状態から発信しても未出現、成功した4回目は接続直後の初回通話)。残存検出時だけでなく毎回ACLを張り直し「接続直後の初回通話」条件を作る。
+- Pi発の `bluetoothctl connect` / `ConnectProfile` は実測で常時タイムアウト (42秒で le-connection-abort、SDP record timeout)。再接続はXperia側 Bluetooth設定画面をADB UI操作 (uiautomator dump + tap) で行う。詳細画面ではタイトルではなく「接続」ボタン中心をタップ (詳細画面でタイトル連打し再接続2回失敗の実測)。別デバイス詳細画面なら誤接続防止で None。再接続待ち connect_wait=30s、card待ち card_wait=15s、poll 0.5s、切断後2秒待機。discoverable/pairableは成功有無に関わらず必ずoffへ戻す。
+- コントローラ固着: command tx timeout連発で hci0 が DOWN、power on も失敗。hci_uart_bcm の serdev unbind/bind でファームウェア再ロードし復旧 (sudo -n)。接続失敗時に1回だけ復旧して再試行。
+- 通話中のプロファイル切替を廃止: 通話中切替は eSCO二重セットアップ競合を踏む方向。プロファイル切替は precheck (idle時) のみ、audio-gateway → headset-audio-gateway の順に試行。
+- ScoWatchdog: 発信後ノードが揃わないまま12秒で timeout (切断+VMへ sco_timeout 報告)。旧5秒プロファイル切替は廃止。ノード揃えば以後発火しない。
+- 発信後に現れたノードでのみ recorder/player を起動。発信前は起動しない (残存ノードに張り付き実SCOが開かない store-call-2)。ノード消滅で停止、別ノードへ交替で再起動。
+- dial時のPi側多層防御: 番号形式 `^0\d{9,10}$` と approved=True を再確認 (不備は dial_rejected reason=number_or_approval)。precheck後に残存SCOノードがあれば発信拒否 (dial_rejected reason=residual_sco_nodes)。
+- 切断保証: ensure_hangup が発信済みかつ call_state!=0 なら必ず切断。VM切断・異常終了時も finally で実行。
+- go_home (keyevent 3): 一連の動作 (precheck/BT再接続/発信/終了) をホーム画面から開始しホーム画面で終える本人恒常指示。precheck開始時とセッション終了時に実行。
+- --serve 常駐: systemd user service、SIGHUP無視。SSH切断SIGHUPで bridge が死んだ再テスト失敗の対策。token は `~/.config/musephone/token` (0600)、欠落/空は fail-closed。--serve/--listen で --allow-no-auth は拒否。
+
+## 3. 音量制御 (反響対策)
+
+- 本人フィードバック: 自分の声だけ反響 (AI音声は反響なし)。
+- settings値書き換えは AudioService 実音量に効かないと実測 (VOICE_CALL 7/7・BT_SCO 15/15のまま) → precheckの音量最小化処理は廃止。
+- `cmd media_session volume` も AppOps 不具合で不可。
+- 残る手段は通話中音量キー (keyevent 25=下げ / 24=上げ)。job=10実測: キー6回で STREAM_BLUETOOTH_SCO bt_sco 15→9 (1回=1段)、VOICE_CALL不変。1段約2〜2.5dB推定。SCOは Min0/Max15。
+- Pi側 wpctl sink 0.5 は job=10 で Android 側への同期を確認できず、AI音声を相手へ小さくするだけだったため廃止。
+- 発火条件: 発信済み + call_state==2 (offhook) + 発信後に起動した新ノードで recorder/player 稼働中 + 未実行、の1回だけ。通話外で送ると MUSIC 音量が下がるだけなので送らない。
+- 目標値 6 の根拠:
+  - job=9 (音量15): 発話RMS数千 (p95約5800)、会話成立・反響あり。
+  - job=11 (下限1まで下げ): 相手音声RMS最大151でゲート閾値450に届かず会話不成立 (反響は消えた)。
+  - 1段約2〜2.5dB推定で 15→6 は約18〜22dB低下 (振幅約0.08〜0.13倍)。発話RMSは数百程度に落ちるが、ゲート閾値180化 + AGC強化で第一声を拾える見込み。
+  - test-call4/job=9 録音を0.09倍にスケールした事前検証: 呼出音では解放されず発話で解放。目標5 (約0.06倍) では解放されなかったため6を採用。反響が残れば5、ゲート不発なら7へ段階調整。
+- 実音量の現在値 (dumpsys audio の STREAM_BLUETOOTH_SCO bt_sco) から差分だけ送る。15→6は下げ9回、9→6は下げ3回。目標未満 (job=11後の1等) は上げて戻す (1→6は上げ5回)。現在値不明時は下げ15回で最小0へ頭打ち→上げ6回で確定。
+- 音量制御結果は before/plan/presses/keyevent_rcs/after_keyevent を記録し volume_control イベントでVMへ通知。
+
+## 4. 音声入力処理 (audio_input.py)
+
+実測根拠は test-call4-user.wav (test-call4) と job=11/12。
+
+- 問題: 応答前の呼出音 (400Hz/880Hzトーン、RMS最大約7800) が Live に送られ、相手の第一声 (「依頼者です。」RMS約2400) の文字起こしが崩れた。録音再生検証では発話区間切り出し+ピーク正規化×1.97で正確に認識。
+- 実測 (test-call4-user.wav):
+  - 呼出音区間: RMS 6700〜8000、クレストファクタ (peak/RMS) 約2.3、スペクトル集中度 (最大ビン電力/全電力) 0.49〜0.60、ピーク400/880Hz。別表記で呼出音のクレスト実測1.5〜2.3、集中度0.45〜0.66。
+  - 発話区間 (5.5〜6.2秒): 100ms RMS 1000〜4300、クレスト約5.5 (別表記2.0〜5.4)、集中度0.43以下 (発話は概ね0.44以下)。
+  - 無音区間RMSはほぼ0 (job=11でも0〜3)。
+- ゲート閾値: SPEECH_RMS_MIN=60 (旧450→180→60)。job=12 (SCO目標6) は発話フレーム中央値RMS約390、静かな相手・子音は100未満もありうるため60へ。無音誤解放余地は小さい。
+- 呼出音判定 is_tone_frame: TONE_RMS_MIN=40、TONE_CREST_MAX=2.6 (純音1.41、呼出音実測1.5〜2.3、発話2.0〜5.4)、TONE_CONC_MIN=0.45 (呼出音実測0.45〜0.66、発話概ね0.44以下)、TONE_FREQ_BANDS=350〜450Hz / 800〜950Hz (呼出音は400/880固定、発話は150Hz付近等を変動。150Hz集中の発話を誤判定しないため帯域限定)。DFTビン50Hz刻み100〜2000Hz、Hann窓。
+- ゲート解放: GATE_SPEECH_FRAMES=8 / GATE_WINDOW=12 (直近12フレーム中8=160ms発話)。
+- トーン密度ガード: 閾値180化でトーン判定境界の呼出音フレームが発話扱いされ誤解放 (test-call4実録音で0.92秒で解放)。直近 GATE_TONE_WINDOW=25フレーム (500ms) にトーンが GATE_TONE_MAX=3 以上あれば解放保留。呼出音停止後500msで解放され第一声はリングバッファから送る。
+- リングバッファ: RING_FRAMES=40 (800ms)、解放時に発話開始の FLUSH_PREROLL=5 (100ms) 前から正規化してまとめて返す。バッファ発話RMSの中央値で初期ゲイン prime (二乗平均は大フレームに引かれ初期ゲイン不足のため)。
+- ゲート前・EchoMute中の出力はデジタル無音ではなく微小ディザ (決定的LCG、振幅±30、RMS約17、発話判定閾値60未満) に置換。
+  - 根拠: 全ゼロ無音を送り続けると Live 切断を実測 (無音20秒プローブは約2秒で切断、微小ノイズ±30は20秒生存、faithfulプローブ冒頭無音切断3.3秒とも一致)。
+- AGC (GainNormalizer):
+  - TARGET_RMS=4000 (約-18dBFS)、GAIN_MIN=0.4、GAIN_MAX=32 (約30dB)、GAIN_PRIME_MAX=24、GAIN_INIT=1.5、AGC_RMS_MIN=35 (ゲート閾値未満でもAGC更新)、EXPANDER_RMS=30 (未満は比例減衰、無音・微小ノイズの増幅防止。発話の尾はRMS30以上で通常ゲイン)。
+  - job=12 は発話中央値RMS約390で約10倍必要。より静かな相手 (RMS125) でも目標へ届くよう上限32倍。旧記述に「上限4→10倍」があるが現行は32。
+  - 平滑化: 大きい音へは速く追随 alpha=0.35、小さい音へは緩やか alpha=0.12。
+  - 変化率: 上げ +4%/frame (約+0.34dB、8→24倍を発話約0.6秒で到達)、下げ -10%/frame。旧+0.02/frame絶対値では高ゲイン域の目標到達が数秒遅れた。
+  - ソフトクリップ SOFT_CLIP=24000 (超はtanhで圧縮)、HARD_LIMIT=31000、出力は±31000へクランプ。
+- 出力側エクスパンダ併用でノイズ増幅は限定的。
+
+## 5. 会話制御 (conversation_control.py / test_call.py)
+
+### 待機ナレーション破棄 (job=5)
+- 背景: store-call-5 / job=5。相手名乗りが「ここからファイルに」と崩れ、AIが店舗名を認識できず「名乗るまで待機します」等の内部状態を音声で読み上げ続け用件提示に進めなかった。
+- 3層対策: プロンプト台本+想定語彙 / NarrationFilter / GreetingFallbackMonitor。
+- NarrationFilter: ターン冒頭のAI音声を保留し、出力文字起こしで narration 判定ならターンごと破棄。音声と文字起こしの到着順は前後する (job=5実測: 1ターン目は音声が文字起こしより0.78秒先行、2・3ターン目は文字起こしが先行) ため判定付くまでバッファ。hold_timeout=1.2秒で判定不能なら解放 (fail-open、無音通話防止)。保留はターン冒頭のみ。
+- NARRATION_MARKERS: 待機します/待機中/待機して/無音で待/無音のまま/名乗るまで/名乗りがない/名乗りが聞き取れ/相手が店舗/相手が名乗/店舗名を名乗/内部状態/システムプロンプト/指示に従/ルールに従/引き続き無音/まだ店舗/明確な名乗り。「お待ちしております」は正当な声かけなので除外。
+- LEGIT_MARKERS: AIアシスタントです/お忙しいところ/すみません/もしもし/お電話口/ありがとうござい/承知いたし/確認させて/確認のお電話/失礼いたし/かしこまり。
+- 判定: narration が legit より先、または括弧書き独白「（…）」「(…)」で開始 → narration。マーカーなしで8文字以上の通常発話は legit 解放。
+
+### 挨拶フォールバック (GreetingFallbackMonitor)
+- 根拠: 正常時は相手発話終了から約0.8〜1.4秒でAI挨拶開始 (遅延実験・job=5実測)。
+- 条件: ゲート解放から7.0秒、かつ相手の最終発話活動から4.0秒経過しても正当AI発話が解放されない → fallback_greeting 指示を1回。相手が長く話している間は期限延長。指示後も始まらなければ8.0秒後にもう1回だけ (max_fires=2)。
+- FALLBACK_INSTRUCTION: 名乗り認識有無に関わらず今すぐ挨拶と用件、待機・内部判断は発話しない。
+
+### EchoMute
+- SCO経路でAI音声が相手側マイク/内部経路で戻り Live が自己応答するループを実通話で確認。
+- AI音声フレーム送信のたびに時刻を記録し、最後の送信から tail=0.4秒は相手音声を Live へ送らずディザに置換。再生見込みはフレーム数×20ms + prebuffer=0.5秒 (Piプリバッファ分) で積み上げ。
+- 代償: AI発話中の相手割り込み (バージイン) は拾えない。
+
+### 無音・上限監視
+- SilenceMonitor:
+  - 根拠: 店舗の保留は通常30〜60秒程度で戻る。povo通話料は30秒22円 (30秒単位) で無音待機は課金、AUTO-STOPは5分。
+  - 相手発話・AI発話後に無音45秒 (nudge_after) で一度だけ声かけ (「お電話口でお待ちしております」)。nudge後のAI発話では数え直さない (75秒上限を守る)。
+  - 無音75秒 (hangup_after) で終了・切断。応答前は発信から90秒 (no_answer_after) で切断 (携帯網呼び出しは通常60秒前後で留守電/圏外案内へ)。
+- ScoSilenceMonitor: offhook後10秒間、相手RMSピークがほぼ0 (<20。呼出音・発話・環境音はいずれも大きく超える) かつゲート未解放なら SCOリンク不成立とみなし切断。
+  - 根拠: 成功した4回目は発信1.6秒後にSCOノード出現し呼出音が入った。6回目は残存ノードで呼出音すら入らずRMS 0〜1の完全無音が26秒続いた。povo 30秒単位なので10秒で切れば1単位。
+- AUTO-STOP: MAX_SECONDS=300秒 (5分、povo 5分かけ放題に合わせる)。test_call の監視ループと gemini_live.SessionController の両方で上限。
+- ゲート解放契機: 入力側 InputProcessor の解放、または user 文字起こし到着。解放時に silence/greeting/stage を更新。
+- 応答前発話抑制 (_pre_gate_ai_suppressed): job=10 (応答なし発信) で呼出中に Live 切断→再接続時の継続指示でAIが呼出音に用件を発話。音声はゲートで破棄されたが会話段階が purpose へ誤って進んだ。
+  - 対策1: ゲート解放前の再接続では継続指示を送らない (live_reconnect_waiting_gate)。
+  - 対策2: 応答前に始まったAIターンは途中でゲートが開いてもターン終了まで破棄し、会話記録・段階判定 (文字起こし・音声) に入れない。_play_ai_pcm でも最終防衛として破棄。ターン完了時に pre_gate_ai_turn_discarded を記録。
+- ディザ置換: ゲート前・EchoMute中の「無音」を微小ディザに置換 (§4参照)。デジタル無音連続送信で Live 切断される問題への対策。
+
+## 6. 会話段階・完了判定 (ConversationStageTracker / store_call.py)
+
+- 背景: job=6 で挨拶途中に Live 切断しても「会話成立」で done になった。
+- 段階: waiting → greeting → purpose → awaiting_answer → answer → repeat → closing / declined / voicemail。
+- PURPOSE_MARKERS: 在庫/値段/価格/お値段/教えていただけ/確認させて/聞き取りやすい/遅延は気になり。
+- REPEAT_MARKERS: ですね/承知いたし/かしこまり/分かりました/わかりました。
+- CLOSING_MARKERS: ありがとうございました/失礼いたします/失礼します/テストを終了。
+- DECLINE_MARKERS: お断り/対応できません/対応いたしかね/AIとは/AIとの通話は/お答えできません。
+- VOICEMAIL_MARKERS: 留守番電話/留守電/メッセージをどうぞ/発信音の後/おかけ直しください。
+- 完了判定 purpose_completed: 相手が declined / voicemail (正当な結末)、または purpose_at・answer_at・repeat_at が全て立つ (用件提示+相手回答+復唱到達)。
+- 会話成立判定: ゲート解放済み、かつ user 文字起こしが1件以上あること。無音・ゲート未解放は成立扱いしない (store-call-2)。
+- store_call.py の失敗名:
+  - 会話不成立: error `no_conversation: {failure_reason|no_conversation}`
+  - 目的未達: `purpose_incomplete:stage={stage}` (挨拶途中切断等を成功扱いしない job=6)
+  - orchestrator例外: `orchestrator error: {e}`
+  - orchestrator rc≠0: `orchestrator rc={rc} {failure_reason}`
+- Orchestrator の failure_reason 名: dial_rejected:{reason} / sco_timeout / sco_silence / live_lost:{why} / no_conversation / purpose_incomplete:stage=... / orchestrator_error:{型名} / live_lost:reconnect_exhausted / live_lost:reconnect_failed。
+- 要約 (summary) は文字起こしの user 発話抜粋。判断・要約確定は Muse 側の責務。
+
+## 7. Gemini Live (gemini_live.py / test_call.py)
+
+- モデル: `models/gemini-3.8-live`。thinking指定なし (DEFAULT_THINKING=None)。3.8-live は thinkingLevel 非対応で setup 1007 拒否を実測。
+- 選定経緯 (2026-12-20 遅延実験):
+  - 旧 native-audio は応答遅延2.5〜4.0秒、新世代Liveは約0.8秒。
+  - gemini-3.1-flash-live-preview は数値文字起こし完全一致+復唱実施で最良だったが、当初本人判断で gemini-4-live + thinking=low を採用。
+  - gemini-4-live は実通話 job=6/7/8 で3回連続 Live 切断、再現プローブでも切断頻発。本人指示で 3.8-live へ変更。
+  - 3.8-live: 実通話パターン再現で切断なし完走、遅延0.73/0.79秒、数字認識・復唱正確、customVocabulary実効。
+- 言語既定 ja-JP: 言語未指定だと相手の日本語発話がスペイン語様に誤認された (test-call4)。input/outputAudioTranscription の languageCodes と speechConfig.languageCode に指定 (ヒントであり厳密固定ではない)。
+- VAD: silenceDurationMs=500、startOfSpeechSensitivity/endOfSpeechSensitivity=HIGH、prefixPaddingMs=20、disabled=False。言い淀みで割り込まない実測。
+- customVocabulary: ジョブの purpose/questions/vocabulary から店舗名・商品名を抽出し最大100語 (抽出は100件上限、公式推奨100語以下、API最大1000語)。3.8-live で実効性確認。
+- sessionResumption: setup に `sessionResumption: {handle: 最新handle or None}`。sessionResumptionUpdate は resumable=True かつ newHandle 非空のときだけ上書き (公式仕様)。handle は終了後2時間有効。ログは末尾4文字にマスク。
+- 発信前接続: connect_with_retry (attempts=3、backoff 2/4秒)。発信後はリトライせず切断時hangup (呼び直さない)。
+- setup完了まで音声を送らない: 発信前にSCOノードが残っていると音声フレームが流れ続け、setupより先に realtimeInput を送ってサーバが close 1007 "First message in the stream must be a setup message" で切断 (store-call-1、setup_probe race2で再現)。RealLiveClient.ready ガード + send_audio が False。send_json は ready 前例外。
+- setup実測約1.3秒。通話中Live再接続上限 LIVE_RECONNECT_MAX=2回、全体予算 LIVE_RECONNECT_BUDGET_S=15秒 (povo 30秒単位・無音通話を長引かせない)。予算超過・失敗尽きは live_lost で切断報告。
+- 再接続: 旧ハンドル保持していれば resumption handle で再開 (失敗時は handle を捨て次回は新規接続+会話文脈テキスト)。handle無しは transcripts から `_context_handoff_text` を送る。
+- 再接続前ゲート未解放時は継続指示を送らない (job=10対策、§5)。
+- 再接続中の相手音声は `_live_audio_buffer` に最大750フレーム保持し再接続後に先に流す。
+- 再接続後の継続指示: handle再開は「接続が回復しました。先ほどの発話の続きから自然に再開…最初から名乗り直さない」。新規は会話履歴+台本続き。ゲート解放済みのみ。
+- 24kHz出力は VM側で線形補間リサンプルして16kHzへ。
+- 安全条項 SAFETY_CLAUSES: system_prompt 差し替え時も必ず末尾に強制付加。
+  - AI名乗りは冒頭でしない (挨拶最小限、例「すみません、」)。AIか・誰かと聞かれたら「AIアシスタントです」とだけ答え依頼者名は出さない。人間を装わない。
+  - 確認のみ、予約・取り置き・購入・個人情報開示の権限なし。
+  - 回答は復唱確認、相手が言っていないこと (税込/税別等) を補わない。
+  - 断られたら謝って即終了、再発信・かけ直ししない。
+  - 留守番電話・自動音声案内は用件を残さず終了。
+  - 通話は5分以内 (MAX_CALL_SECONDS=300)。
+
+## 8. 安全ガード・承認フロー
+
+- 承認多層ガード:
+  1. VM CLI: test_call.py は `--dial` と `--approved` 両方必須 (`--dial` 単独は rc=2)。Orchestrator(dial=True, approved=False) は ValueError。store_call dial は CLI `--approved` 必須。
+  2. DB: jobs.py は approved=False のジョブを dialing に進めない (ApprovalRequired例外)。enqueue は既定 approved=False。approve で approved=1。
+  3. Pi側: dial ctrl で NUMBER_RE (`^0\d{9,10}$`) と approved is True を再確認、不備は dial_rejected。precheck後の残存SCOノードでも拒否。
+- 番号正規化: call.py は空白・ハイフン・括弧除去、+81 は 0 に置換、JP_NUMBER=`^0\d{9,10}$`。実発信は `--execute` と `--approved` 両方必須 (既定dry-run)。
+- かけ直し: jobs.MAX_ATTEMPTS=2 (初回+1回)。attempts>=2 で dialing 遷移不可。各回とも承認必須。断られたら再発信しない (プロンプト条項)。
+- 用件限定: 在庫・価格・営業時間等の確認のみ。予約・購入権限なし。
+- 録音・文字起こしは本人確認用のみ、公開・目的外利用しない。
+- 秘密は環境変数か0600ファイル。token は HMAC比較、ログ・APIキーはヘッダ/環境変数のみ。
+
+## 9. ジョブ・入口・保存物
+
+- jobs.py: SQLite。状態 queued/dialing/talking/done/failed。
+  - 遷移: queued→dialing/failed、dialing→talking/failed/queued (queued戻し=再試行)、talking→done/failed、done/failed は終端。
+  - カラム: id, destination, purpose, questions(JSON), approved, state, attempts, transcript, summary, error, created_at, updated_at, vocabulary(JSON、後付けALTER)。
+  - 未承認ジョブは dialing 不可。attempts上限2。
+- store_call.py フロー:
+  1. enqueue: `--number --purpose --question ... [--store] [--vocab]`。番号形式検証、質問最低1、未承認で登録。想定語彙表示。
+  2. approve --job ID: 本人承認。
+  3. show --job ID: ジョブ・生成プロンプト・文字起こし表示。
+  4. dial --job ID --approved: CLI承認+DB承認の両方。dialing→talking遷移後 Orchestrator 実行。完了時 done、会話不成立/目的未達/rc≠0は failed。
+- Orchestrator (test_call.py) 実行フロー:
+  - direct 経路: SSHで token 取得 (`~/.config/musephone/token`)、bridge direct (Tor プロキシCONNECT経由) へ接続、auth、ready待ち、ping(clock sync)、precheck要求/待機、dial要求。Live接続成功後に dial (setup遅延を相手に待たせない)。監視ループ 0.5秒。終了時 stop ctrl、Live close、save、summary。
+  - 保存物:
+    - `jobs.db` (store_call)
+    - `{prefix}-user.wav` / `{prefix}-ai.wav` (16kHz mono PCM16)
+    - `{prefix}-transcript.md` (見出し・宛先末尾4・計測値・文字起こし・イベント)
+    - `{prefix}-summary.json` / `{prefix}-summary-{stamp}.json` と .md (計測サマリ)
+    - `sessions-index.jsonl` (セッション横断1行JSON、1MB超で.1退避)
+    - `{prefix}-events.jsonl` (VM側 EventLog)
+    - Pi側: `session-{stamp}-{pid}-{rand}-events.jsonl`、`session-*-user.raw` / `session-*-ai.raw`、`session-*-btmon.btsnoop/.txt`、`session-*-kernel.log`、`pi-bridge.log` (1MBローテーション)
+  - prefix は既定 test-call、店舗は store-call-{job_id}。
+
+## 10. 計測・観測・ログ
+
+- TimingTracker マーク/スパン: cred_fetch、bridge_connect、login、precheck_total、live_setup、dial_to_offhook、offhook_to_sco_nodes、offhook_to_recorder、offhook_to_player、offhook_to_gate、gate_to_first_ai、dial_to_first_ai、call_duration、hangup_to_idle、idle_to_bridge_end、save、total。Pi側も session_start/dial_received/dial_sent/offhook/call_idle/hangup_received/sco_nodes_first 等。
+- JitterEstimator: RFC3550式 (jitter += (|interval-20ms| - jitter)/16)、到着間隔・バッチ間隔の分布 (mean/p50/p95/p99/min/max)、60ms超gap数、seq欠落・順序逆転。
+- Distribution: cap=20000、超過時は半分へ間引き stride二倍。SecondSeries: 1秒バケット最大900。TurnTracker: 発話RMS>800、発話終了0.5秒無音、応答遅延ms分布。StateTransitions: 遷移最大500件。append_index は1MB超で退避。
+- 観測 (observability.py SystemSampler): 5秒間隔。CPU (/proc/stat)、MemAvailable/Total、thermal_zone0温度、load1、usb0/wlan0/eth0 rx/tx差分、Tcp RetransSegs差分、hcitool lq/rssi (MACは接続中デバイスのみ)。service_states: pipewire/wireplumber/musephone-bridge の is-active (開始/終了時)。android_snapshot: dumpsys telecom の音声ルート、bluetooth_manager のHFP状態 (最大20件保持)。本番経路 (capture_btmon) のみadb実行。集計は min/max/avg/last のみ。
+- btmon: 本番セッション中 `sudo -n btmon -w` でHCIログ保存、停止時にデコードフィルタ (SCO/Synchronous/unknown connection/Disconnect/Connection Complete/Reject/Error/status/HCI Command/HCI Event、最大2000行) とカーネルログ (Bluetooth/hci 関連、直近500行) を残す。btmonはroot権限必要 (一般ユーザーはbind不可を実測)。btsnoopにSCO音声が含まれるため保持は直近10セッション (prune_btmon_files が btsnoop/txt/kernel.log を一括削除)。
+- raw音声はセッションごとに別名 (stamp-pid-乱数3byte) で上書きしない。
+- 計測: Piシステム/ノード間隔/音量制御/before-after dumpsys。VM側: フレーム到着統計・1秒ごと audio_stats、EchoMute遷移、Live切断スナップショット (接続秒数・受信数・最終メッセージ種別・goAway・resumable・handleマスク)、echo_correlation (job=6実測 最大0.06で混入なし)。clock_sync は ping/pong のNTP式オフセット・RTT。
+- 構造化ログ EventLog: JSONL 各行 `{ts(ISO8601), t_rel, side(vm|pi), session, event, data}`。2MB超で1世代 `.1` 退避。ログ肥大防止のため種別カウント/集計。
+- sanitize: キー名に token/auth/key/secret/password/credential を含む辞書項目を除去。文字列は UUID形式 (resumption handle等) を `***末尾4`、電話番号 `\b0\d{9,10}\b` を `***末尾4` にマスク。数値・bool・Noneは保持。
+- テスト: ネットワーク・実機・実発信なしのモックテスト群。録音フィクスチャ未同梱の一部はskip。
+
+## 11. 旧経路 (未使用・削除予定、コードに残存)
+
+- `test_call.py --transport ssh`: 旧方式・非推奨 (本番 direct)。SSH前景で bridge を起動するため SSH切断 SIGHUP で bridge が死ぬ事故があり廃止 (2026-12-20)。コードに残存。`--allow-no-auth` はこの経路専用。
+- `pi_bridge.py --listen`: 1接続のみ待ち受けの旧デバッグ用。本番は `--serve`。コードに残存。
+- `pi_bridge.py` 既定モード (--serve/--listenなし): 127.0.0.1:19001 へ接続する旧逆転送経路。コードに残存。
+- UDP: `UdpSender` / `UdpReceiver` / `JitterBuffer` は relay.py に残存。VM環境でUDP禁止のため本番未使用・VMでは未検証。ジッタバッファ+Opus PLCはUDP採用時の保険として単体テスト済み。
+- relay.py の既定 `BITRATE = 24000` と docstring の「24kbps」は旧記述。本番生成箇所 (test_call/pi_bridge) は OpusCodec(bitrate=16000) を明示。
+- `relay.py` の TCP は本番採用 (MAX_FRAME_AGE_MS=300)。
+- link_direct.py: VMはtailnet非参加、runtimeプロキシの HTTP CONNECT (port 3130 = Tailscale) のみ。UDP/ICMP不通を実測。SSH逆転送は CONNECT→SSH→逆転送TCPの二重包装、直結は1枚少ない。プロキシ認証情報は環境変数から読みログ・保存しない。
+
+## 12. 未検証・残課題・記述ズレ
+
+- DESIGN.md 記載の未確認: 店舗実発信の前に「対策後構成での再テスト発信1回による実音質・エコー・終了検出の確認」が残る。テスト発信は初回ブチブチ→対策後再テストは bridge 死亡で無音→常駐化で対策、の経緯。
+- 目標音量6は事前検証 (0.09倍スケール) ベース。実回線で反響が残れば5、ゲート不発なら7へ段階調整する前提。
+- 実回線での Live 再接続の完全検証はテスト発信・モック中心 (実通話切断後の再接続テストが残課題)。
+- 音声が取れない場合の次候補 ofono は未採用。
+- コード内記述のズレ (コード値が正):
+  - DESIGN.md「AGC上限を4->10倍へ上げた」および pi_bridge.py 音量コメント「AGC最大10倍」は旧値。現行 audio_input.GAIN_MAX=32.0 (GAIN_PRIME_MAX=24.0)。
+  - DESIGN.md「SCO watchdog: 発信後5秒ノード無しでプロファイル切替試行、12秒で自動切断」は旧仕様。現行 ScoWatchdog は切替を廃止し12秒 timeout のみ (precheck時のみ profile switch)。
+  - relay.py docstring/既定 BITRATE=24000 は旧記述。稼働コードは 16000 明示。
+  - audio_input.py 冒頭 docstring「ゲート解放前は無音を返す」は旧記述。現行は微小ディザ返却。
+  - mock_call.py docstring の「相手が店舗名を名乗るまで待機」は旧プロンプト。現行は「名乗りが聞き取れなくても第一声が終わったら挨拶と用件へ進む」。
+  - DESIGN.md の Phase 1.5 節 (2026-12-20時点) は「Live系モデル無し・実接続未検証」とあるが、同ファイル後段に実接続検証済みと訂正あり。gemini_live.py も訂正記載。
+
+## 13. 出典表
+
+| 節 | 出典 (ファイル:行) |
+|---|---|
+| 1 回線・帯域 | DESIGN.md:22-33, 71-77, 87-94; relay.py:1-16, 29-32, 230-232, 256-309; pi_bridge.py:1082-1108, 1421-1422; link_direct.py:1-10 |
+| 2 音声経路・BT/SCO | DESIGN.md:16-20, 89-91, 99-108; README-HFP.md:3-28; pi_bridge.py:1-21, 128-189, 332-369, 392-570, 572-642, 801-810, 899-913, 915-1028, 1029-1062, 1286-1398, 1401-1460; test_call.py:904-928; tests/test_sco_residual.py:80; tests/test_sco_watchdog.py:16-25; tests/test_go_home.py:1-28 |
+| 3 音量制御 | pi_bridge.py:191-219, 221-329, 1219-1251, 1327-1337; DESIGN.md:123-136; tests/test_volume_control.py:1-11, 121-148, 166-198 |
+| 4 音声入力 | audio_input.py:1-70, 73-89, 103-147, 150-209, 212-273; DESIGN.md:130-136; tests/test_audio_input.py:110-160, 167-202 |
+| 5 会話制御 | conversation_control.py:1-229; test_call.py:44-48, 62-184, 224-228, 438-458, 599-618, 626-676, 732-741, 772-778, 790-814, 985-998, 1026-1033; DESIGN.md:137-139; tests/test_pre_gate_suppression.py:1-10; tests/test_echo_mute.py:17-20 |
+| 6 会話段階 | conversation_control.py:232-323; store_call.py:1-20, 123-161; test_call.py:1009-1018, 1026-1037; tests/test_live_reconnect.py:77 |
+| 7 Gemini Live | gemini_live.py:1-64, 73-203, 213-244, 291-529, 563-633; test_call.py:44-48, 528-633, 679-814, 929-953; DESIGN.md:78-85; tests/test_model38_echo.py:1-8, 23-30; tests/test_live_setup_race.py:1-25; tests/test_live_reconnect.py:1-50 |
+| 8 安全ガード | gemini_live.py:51-64, 117-156; test_call.py:196-201, 956-960, 1186-1205; pi_bridge.py:989-1009; jobs.py:1-6, 12-20, 82-96; store_call.py:1-30, 93-108; call.py:1-16, 23, 69-79; DESIGN.md:35-47 |
+| 9 ジョブ・保存物 | jobs.py:12-102; store_call.py:1-190; test_call.py:194-286, 816-1020, 1043-1183; event_log.py:1-74; pi_bridge.py:830-872, 1358-1398; README.md:55-67 |
+| 10 計測・観測 | metrics.py:1-452; observability.py:1-234; pi_bridge.py:645-798, 845-872, 1205-1217, 1264-1284, 1347-1356; test_call.py:339-436, 462-513, 1043-1102, 1110-1145; event_log.py:1-81; DESIGN.md:87-98 |
+| 11 旧経路 | test_call.py:4-9, 831-888, 1194-1197; pi_bridge.py:4-14, 1412-1460; relay.py:1-16, 32, 124-228, 230-309; link_direct.py:1-49; DESIGN.md:116-118 |
+| 12 未検証・残課題 | DESIGN.md:58-85, 119-121; pi_bridge.py:202-208; relay.py:11, 32; audio_input.py:9-11, 73-77; mock_call.py:5-8; gemini_live.py:8-10 |
