@@ -214,7 +214,10 @@ class Orchestrator:
         self._had_sco = False
         self.save_prefix = save_prefix
         self.title = title
-        self.silence = SilenceMonitor()
+        # external (LINE) は呼出音・着信前待ちが長いため応答前上限を150秒に
+        # 延長する (通常は既定90秒のまま)。
+        self.silence = SilenceMonitor(
+            no_answer_after=150.0 if external else 90.0)
         self.sco_silence = ScoSilenceMonitor(timeout=120.0 if external else 10.0)
         self.failure_reason = None
         self.prebuffer_ms = prebuffer_ms
@@ -504,8 +507,10 @@ class Orchestrator:
                 self._had_sco = True
                 self.timing.mark("sco_nodes_first", self.now())
             elif getattr(self, "external", False) and \
-                    getattr(self, "_had_sco", False) and \
-                    self.gate_released:
+                    getattr(self, "_had_sco", False):
+                # externalは応答前でもSCOノード消失=通話終了扱い
+                if not self.gate_released and not self.failure_reason:
+                    self.failure_reason = "external_ended_before_gate"
                 self.log("external_call_ended_nodes_gone")
                 self.call_ended.set()
         elif ev == "recorder_started":
@@ -1222,6 +1227,11 @@ class Orchestrator:
         try:
             self.external_dial_hook(self.log)
             self.log("external_dial_done")
+            # Pi側watchdogを45秒に再設定させる (best-effort)
+            try:
+                self.send_ctrl({"cmd": "external_dial_done"})
+            except Exception as e:
+                self.log("external_dial_done_ctrl_error", e)
         except Exception as e:
             self.failure_reason = f"external_dial_error:{type(e).__name__}"
             self.log("external_dial_error", e)
