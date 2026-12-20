@@ -4,17 +4,21 @@
 # 使い方: LINE_FRIEND_NAME=<名前> ./line_call.sh call     # 発信する（本人指示がある場合のみ）
 #         ./line_call.sh hangup   # 通話終了してホームに戻す
 # 各ステップでスクショ保存＋UIダンプのキーワード検証。失敗したらそこで止まる。
+# UI操作は android_control.py (CLI) に集約し、このシェルは手順のみを持つ。
 set -eu
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+PY="${PYTHON:-python3}"
+CTL="$DIR/android_control.py"
 SHOT_DIR="${LINE_CALL_SHOT_DIR:-/tmp/line-call-steps}"
 mkdir -p "$SHOT_DIR"
 STEP=0
 
-shot() { STEP=$((STEP+1)); adb exec-out screencap -p > "$SHOT_DIR/step${STEP}-$1.png"; }
-ui_text() { adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1; adb shell cat /sdcard/ui.xml; }
+ctl() { "$PY" "$CTL" "$@"; }
+shot() { STEP=$((STEP+1)); ctl shot "$SHOT_DIR/step${STEP}-$1.png" >/dev/null; }
 verify() { # verify <keyword> <label>
-  if ui_text | grep -q "$1"; then echo "ok: $2"; else echo "NG: $2 (keyword: $1)"; shot "fail-$2"; exit 1; fi
+  if ctl verify "$1" >/dev/null 2>&1; then echo "ok: $2"; else echo "NG: $2 (keyword: $1)"; shot "fail-$2"; exit 1; fi
 }
-tap() { adb shell input tap "$1" "$2"; sleep "${3:-2}"; }
+tap() { ctl tap "$1" "$2" --wait "${3:-2}" >/dev/null; }
 
 case "${1:-}" in
   call)
@@ -23,8 +27,8 @@ case "${1:-}" in
       exit 2
     fi
     START=$(date +%s)
-    adb shell input keyevent 3; sleep 1                       # ホーム
-    adb shell monkey -p jp.naver.line.android -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; sleep 3
+    ctl home --wait 1 >/dev/null
+    ctl launch jp.naver.line.android --wait 3 >/dev/null
     shot friends; verify "友だち" "LINE友だち画面"
     tap 250 840 2                                             # 下の本人
     shot profile; verify "音声通話" "プロフィール画面"
@@ -37,10 +41,10 @@ case "${1:-}" in
     ;;
   hangup)
     tap 360 1265 2                                            # 赤い×ボタン
-    adb shell am force-stop jp.naver.line.android             # 座標が外れても確実に終了
-    adb shell input keyevent 3; sleep 1                       # ホーム
+    ctl force-stop jp.naver.line.android >/dev/null           # 座標が外れても確実に終了
+    ctl home --wait 1 >/dev/null
     shot home
-    echo "通話終了してホームに戻しました"
+    echo "通話終了してホームに戻りました"
     ;;
   *)
     echo "使い方: $0 call|hangup（callは本人指示がある場合のみ）"; exit 2;;

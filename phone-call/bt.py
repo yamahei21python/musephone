@@ -10,6 +10,8 @@ import re
 import subprocess
 import time
 
+import android_control
+
 
 _LOG_FN = None
 
@@ -227,21 +229,19 @@ def parse_tap_target(xml, name=None):
     詳細画面が別デバイスのものなら誤接続防止のためNone。
     見つからなければNone。
     """
-    nodes = re.findall(r"<node [^>]*>", xml or "")
+    nodes = android_control.parse_nodes(xml)
     header = None
     connect_btn = None
     title_target = None
     for node in nodes:
-        m = re.search(r'text="([^"]*)"', node)
-        text = m.group(1) if m else ""
-        rid = re.search(r'resource-id="([^"]*)"', node)
-        rid = rid.group(1) if rid else ""
+        text = node["text"]
+        rid = node["resource_id"]
         if rid.endswith("entity_header_title"):
             header = text
         elif text == "接続" and rid.endswith("button2"):
-            connect_btn = _node_center(node)
+            connect_btn = android_control.node_center(node)
         elif text == name and title_target is None:
-            title_target = _node_center(node)
+            title_target = android_control.node_center(node)
     if header is not None:
         if header != name:
             return None
@@ -256,15 +256,7 @@ def go_home(sleep=time.sleep):
     開始してホーム画面で終わる。途中で設定画面等へ遷移しても、
     次回開始時にホームから始まることを担保する。
     """
-    try:
-        r = subprocess.run(["adb", "shell", "input", "keyevent", "3"],
-                           capture_output=True, text=True, timeout=10)
-        sleep(0.5)
-        _log("go_home rc", r.returncode)
-        return r.returncode == 0
-    except Exception as e:
-        _log("go_home error", e)
-        return False
+    return android_control.home(sleep=sleep, log=_log)
 
 
 def xperia_tap_connect(name=None, attempts=3, sleep=time.sleep):
@@ -278,17 +270,10 @@ def xperia_tap_connect(name=None, attempts=3, sleep=time.sleep):
     """
     for attempt in range(attempts):
         try:
-            subprocess.run(
-                ["adb", "shell", "am", "start", "-a",
-                 "android.settings.BLUETOOTH_SETTINGS"],
-                capture_output=True, text=True, timeout=15)
+            android_control.start_activity(
+                "android.settings.BLUETOOTH_SETTINGS")
             sleep(3)
-            subprocess.run(["adb", "shell", "uiautomator", "dump",
-                            "/sdcard/ui.xml"],
-                           capture_output=True, text=True, timeout=20)
-            xml = subprocess.run(["adb", "shell", "cat", "/sdcard/ui.xml"],
-                                 capture_output=True, text=True,
-                                 timeout=15).stdout
+            xml = android_control.dump_xml()
         except Exception as e:
             _log("xperia_tap_connect adb error", e)
             continue
@@ -299,9 +284,7 @@ def xperia_tap_connect(name=None, attempts=3, sleep=time.sleep):
             continue
         _log("xperia_tap_connect: tap", target, "attempt", attempt)
         try:
-            subprocess.run(["adb", "shell", "input", "tap",
-                            str(target[0]), str(target[1])],
-                           capture_output=True, text=True, timeout=15)
+            android_control.tap_xy(target[0], target[1])
             return True
         except Exception as e:
             _log("xperia_tap_connect tap error", e)

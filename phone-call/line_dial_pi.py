@@ -8,79 +8,33 @@
 誤発信防止のため、プロフィール画面に対象名が表示されていること、および
 「開始」後に通話画面（マイク/通話中/スピーカー/保留）が表示されることを検証する。
 通話画面検証まで通った時だけ stdout に LINE_VOICE_CALL_TAPPED を出す。
+
+ADB操作・UI XML解析は android_control.py に集約。
 """
 import os
-import re
-import subprocess
 import sys
 import time
 
+import android_control
 
-def adb(*args, timeout=30):
-    r = subprocess.run(["adb"] + list(args), capture_output=True,
-                       text=True, timeout=timeout)
-    return r.stdout
+adb = android_control.adb
 
 
 def dump_nodes():
-    adb("shell", "uiautomator", "dump", "/sdcard/ui.xml")
-    x = adb("shell", "cat", "/sdcard/ui.xml")
-    nodes = []
-    for node in re.findall(r"<node[^>]*>", x):
-        t = re.search(r'text="([^"]*)"', node)
-        d = re.search(r'content-desc="([^"]*)"', node)
-        b = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', node)
-        if b:
-            nodes.append({
-                "text": t.group(1) if t else "",
-                "desc": d.group(1) if d else "",
-                "bounds": tuple(int(v) for v in b.groups()),
-            })
-    return nodes
+    return android_control.dump_nodes(adb_fn=adb)
 
 
 def tap(node):
-    x1, y1, x2, y2 = node["bounds"]
-    adb("shell", "input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2))
+    return android_control.tap_node(node, adb_fn=adb)
 
 
-def find(nodes, text=None, desc_contains=None):
-    for n in nodes:
-        if text is not None and n["text"] == text:
-            return n
-        if desc_contains and desc_contains in n["desc"]:
-            return n
-    return None
-
-
-def find_contains(nodes, keywords):
-    """text/desc のいずれかに keywords のいずれかを含むノードを返す。"""
-    for n in nodes:
-        for kw in keywords:
-            if kw in n["text"] or kw in n["desc"]:
-                return n
-    return None
-
-
-def name_visible(nodes, name):
-    """text/desc のいずれかに name を含むノードを返す (無ければ None)。"""
-    if not name:
-        return None
-    for n in nodes:
-        if name in n["text"] or name in n["desc"]:
-            return n
-    return None
+find = android_control.find
+find_contains = android_control.find_contains
+name_visible = android_control.name_visible
 
 
 def wait_for(pred, timeout=20):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        nodes = dump_nodes()
-        hit = pred(nodes)
-        if hit:
-            return hit, nodes
-        time.sleep(1)
-    return None, dump_nodes()
+    return android_control.wait_for(pred, timeout=timeout, adb_fn=adb)
 
 
 def target_node(nodes):
@@ -102,18 +56,15 @@ def main():
     if not name:
         print("ERROR LINE_FRIEND_NAME not set", file=sys.stderr, flush=True)
         return 2
-    adb("shell", "input", "keyevent", "3")  # HOME
-    time.sleep(1)
-    adb("shell", "monkey", "-p", "jp.naver.line.android",
-        "-c", "android.intent.category.LAUNCHER", "1")
-    time.sleep(4)
+    android_control.home(adb_fn=adb, wait_s=1.0)
+    android_control.launch_app("jp.naver.line.android", wait=4, adb_fn=adb)
     # 既に友だち一覧にいれば直接対象へ。いなければホーム→友だち行。
     hit, nodes = wait_for(target_node, timeout=6)
     if hit is None:
         # 座標フォールバック: ホームタブ→友だち行 (実機720x1496で確認済み)
-        adb("shell", "input", "tap", "72", "1400")
+        android_control.tap_xy(72, 1400, adb_fn=adb)
         time.sleep(3)
-        adb("shell", "input", "tap", "400", "300")
+        android_control.tap_xy(400, 300, adb_fn=adb)
         hit, nodes = wait_for(target_node, timeout=25)
         if hit is None:
             print("ERROR target friend not found",

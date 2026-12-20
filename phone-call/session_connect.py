@@ -3,11 +3,11 @@
 責務分割の現状: 接続前段のみここへ分離、出力系は report.py。
 未分割: auth/precheck/Liveセッションと実通話系は Orchestrator に残す。
 """
-import os
 import subprocess
 import time
 
 from link_direct import connect_direct, PI_HOST
+from pi_ssh import ssh_base
 
 
 def connect_to_pi(log, mark, host=PI_HOST, user=None):
@@ -16,22 +16,10 @@ def connect_to_pi(log, mark, host=PI_HOST, user=None):
     成功: (conn, token, None)
     失敗: (None, None, (kind, detail))  # 呼び出し側で log(kind, detail)
     """
-    if user is None:
-        user = os.environ.get("MUSEPHONE_PI_USER", "pi-user")
-    ssh_cmd = ["ssh", "-o", "ConnectTimeout=20",
-         "-i", os.path.expanduser(
-             os.environ.get("MUSEPHONE_SSH_KEY", "~/.ssh/id_ed25519"))]
-    _proxy = os.environ.get("MUSEPHONE_SSH_PROXY")
-    if _proxy:
-        ssh_cmd += ["-o", f"ProxyCommand={_proxy} %h %p"]
+    cmd = ssh_base(host=host, user=user, timeout=20, strict=False,
+                   batch=False, use_proxy=True)
     r = subprocess.run(
-        ssh_cmd + [
-         # sshはpasswd側ホームのknown_hostsを見るため明示
-         # (実行ユーザとHOMEがずれるとホストキー照合に失敗する)
-         "-o", "UserKnownHostsFile="
-         + os.path.expanduser("~/.ssh/known_hosts"),
-         f"{user}@{host}",
-         "cat ~/.config/musephone/token"],
+        cmd + ["cat ~/.config/musephone/token"],
         capture_output=True, text=True, timeout=60)
     token = r.stdout.strip()
     mark("cred_fetched")

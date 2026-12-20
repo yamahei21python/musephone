@@ -113,6 +113,28 @@ python3 line_call.py --approved --friend "本人名"
 - 友だち一致は `text`/`desc` 両方。プロフィール画面に本人名が出ていることを確認してから「音声通話」を押す（不一致なら return 1）。
 - 「開始」タップ後、通話画面（マイク / 通話中 / スピーカー / 保留 のいずれか）を確認してから `LINE_VOICE_CALL_TAPPED` を出力（出なければ return 1）。
 
+### android_control.py（Pi側・ADB UI共通＋CLI）
+
+ホーム・UIダンプ/検証・タップ・スクショ・アプリ起動/停止を共通化。
+`line_dial_pi.py` / `bt.py` / `android.py` / `line_call.sh` から利用。
+
+```sh
+python3 android_control.py home
+python3 android_control.py shot /tmp/screen.png
+python3 android_control.py dump                 # uiautomator XML
+python3 android_control.py nodes                # ノードJSON
+python3 android_control.py verify "友だち" [--timeout 5]
+python3 android_control.py find "音声通話"
+python3 android_control.py tap 250 840 [--wait 2]
+python3 android_control.py keyevent 3
+python3 android_control.py launch jp.naver.line.android [--wait 3]
+python3 android_control.py force-stop jp.naver.line.android
+python3 android_control.py start-activity android.settings.BLUETOOTH_SETTINGS
+```
+
+- `verify` は終了コード 0/1。`shot` は保存先パスを出力。失敗時は stderr＋exit 1。
+- Pythonからは `home` / `dump_nodes` / `wait_for` / `tap_node` / `screenshot` / `launch_app` / `force_stop` / `send_keyevent` 等を呼ぶ。`adb_fn` 注入でテスト可能。
+
 ### line_call.sh（シェル一括操作）
 
 ```sh
@@ -123,7 +145,8 @@ LINE_FRIEND_NAME="本人名" ./line_call.sh hangup   # 終了してホームに�
 - `set -eu`。`LINE_FRIEND_NAME` 必須＋プロフィール名 verify。未設定なら発信しない。
 - ホーム→LINE→友だち→本人行→音声通話→開始 を一括実行。各ステップでスクショ保存（Pi `/tmp/line-call-steps/`）＋UIダンプ検証、失敗したらその場で止まる。
 - 座標固定より UI 検証優先（テキスト/desc 一致＋本人名確認＋通話画面確認）。
-- hangup は×タップ後に `adb shell am force-stop jp.naver.line.android` を追加（LINE VoIP は telephony の `mCallState` に乗らず `keyevent 6` も効かないため）。
+- hangup は×タップ後に `am force-stop jp.naver.line.android` を追加（LINE VoIP は telephony の `mCallState` に乗らず `keyevent 6` も効かないため）。
+- UI操作（`home`/`launch`/`shot`/`verify`/`tap`/`force-stop`）は同ディレクトリの `android_control.py` CLI を呼ぶ（`PYTHON` で python 指定可）。
 
 ### タイムアウト・終了検知（会話テスト時）
 

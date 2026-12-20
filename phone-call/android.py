@@ -8,6 +8,8 @@ import subprocess
 import threading
 import time
 
+import android_control
+
 
 def call_state():
     try:
@@ -152,8 +154,7 @@ def volume_key_plan(before, target=SCO_VOLUME_TARGET_INDEX):
 def hangup(log=None):
     """通話終了キー (keyevent 6) を送る。"""
     try:
-        subprocess.run(["adb", "shell", "input", "keyevent", "6"],
-                       capture_output=True, timeout=10)
+        android_control.send_keyevent(6)
         if log:
             log("hangup sent")
     except Exception as e:
@@ -164,9 +165,7 @@ def hangup(log=None):
 def hangup_line(log=None):
     """LINEアプリを force-stop して通話を確実に終了する (LINE VoIP用)。"""
     try:
-        subprocess.run(["adb", "shell", "am", "force-stop",
-                        "jp.naver.line.android"],
-                       capture_output=True, timeout=10)
+        android_control.force_stop("jp.naver.line.android")
         if log:
             log("line hangup sent")
     except Exception as e:

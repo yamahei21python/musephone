@@ -18,21 +18,9 @@ import subprocess
 import sys
 
 from test_call import Orchestrator
+from pi_ssh import ssh_base
 
-_pi_user = os.environ.get("MUSEPHONE_PI_USER", "pi-user")
-_pi_host = os.environ.get("MUSEPHONE_PI_HOST", "100.64.0.1")
-SSH = [
-    "ssh",
-    "-o", "ConnectTimeout=25",
-    "-i", os.path.expanduser("~/.ssh/id_ed25519"),
-    "-o", "UserKnownHostsFile=" + os.path.expanduser("~/.ssh/known_hosts"),
-    "-o", "StrictHostKeyChecking=no",
-    "-o", "BatchMode=yes",
-    f"{_pi_user}@{_pi_host}",
-]
-_proxy = os.environ.get("MUSEPHONE_SSH_PROXY")
-if _proxy:
-    SSH[1:1] = ["-o", f"ProxyCommand={_proxy} %h %p"]
+SSH = ssh_base(timeout=25, strict=True, batch=True, use_proxy=True)
 
 
 def line_dial(log):
