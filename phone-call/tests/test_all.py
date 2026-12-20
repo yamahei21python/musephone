@@ -4,7 +4,7 @@ import time
 import unittest
 
 import helpers  # noqa: F401
-import relay
+import audio_relay
 import codec
 import jobs
 import gemini_live
@@ -15,16 +15,16 @@ from helpers import tone_pcm_seconds as tone_pcm, rms
 @unittest.skipUnless(codec.opus_available(), "libopus が見つからない")
 class TestOpusCodec(unittest.TestCase):
     def test_roundtrip_and_bitrate(self):
-        codec = relay.OpusCodec()
+        c = codec.OpusCodec()
         pcm = tone_pcm(1.0)
         frame_bytes = 0
         decoded = b""
         for i in range(50):
             chunk = pcm[i * 640:(i + 1) * 640]
-            enc = codec.encode(chunk)
+            enc = c.encode(chunk)
             frame_bytes += len(enc)
-            decoded += codec.decode(enc)
-        codec.close()
+            decoded += c.decode(enc)
+        c.close()
         # 24kbps = 3000 byte/s。ヘッダ込みでも128kbpsに十分収まる
         self.assertLess(frame_bytes, 4000, f"1秒で{frame_bytes}byte")
         self.assertEqual(len(decoded), len(pcm))
@@ -32,21 +32,21 @@ class TestOpusCodec(unittest.TestCase):
         self.assertGreater(rms(decoded[6400:]), rms(pcm) * 0.5)
 
     def test_plc(self):
-        codec = relay.OpusCodec()
+        c = codec.OpusCodec()
         for i in range(5):
-            codec.decode(codec.encode(tone_pcm(0.02)))
-        plc = codec.decode(None)
-        codec.close()
+            c.decode(c.encode(tone_pcm(0.02)))
+        plc = c.decode(None)
+        c.close()
         self.assertEqual(len(plc), 640)
 
 
 class TestUdpRelay(unittest.TestCase):
     def test_tcp_loopback(self):
-        codec_tx, codec_rx = relay.OpusCodec(), relay.OpusCodec()
+        codec_tx, codec_rx = codec.OpusCodec(), codec.OpusCodec()
         received = []
-        rx = relay.TcpReceiver(0, codec_rx, received.append, host="127.0.0.1")
+        rx = audio_relay.TcpReceiver(0, codec_rx, received.append, host="127.0.0.1")
         rx.start()
-        tx = relay.TcpSender("127.0.0.1", rx.port)
+        tx = audio_relay.TcpSender("127.0.0.1", rx.port)
         pcm = tone_pcm(1.0)
         for i in range(50):
             tx.send_audio(codec_tx.encode(pcm[i * 640:(i + 1) * 640]))
@@ -177,11 +177,11 @@ class TestE2EMockCall(unittest.TestCase):
         ctl.start()
 
         # 上り: 店舗側音声 (1秒トーン) を中継してVMで受ける
-        codec_tx, codec_rx = relay.OpusCodec(), relay.OpusCodec()
+        codec_tx, codec_rx = codec.OpusCodec(), codec.OpusCodec()
         uplink = []
-        rx = relay.TcpReceiver(0, codec_rx, uplink.append, host="127.0.0.1")
+        rx = audio_relay.TcpReceiver(0, codec_rx, uplink.append, host="127.0.0.1")
         rx.start()
-        tx = relay.TcpSender("127.0.0.1", rx.port)
+        tx = audio_relay.TcpSender("127.0.0.1", rx.port)
         pcm = tone_pcm(1.0)
         for i in range(50):
             tx.send_audio(codec_tx.encode(pcm[i * 640:(i + 1) * 640]))
@@ -198,11 +198,11 @@ class TestE2EMockCall(unittest.TestCase):
         pcm16 = gemini_live.resample_24k_to_16k(pcm24)
 
         # 下り: 応答をOpus中継で店舗側へ戻す
-        codec_tx2, codec_rx2 = relay.OpusCodec(), relay.OpusCodec()
+        codec_tx2, codec_rx2 = codec.OpusCodec(), codec.OpusCodec()
         downlink = []
-        rx2 = relay.TcpReceiver(0, codec_rx2, downlink.append, host="127.0.0.1")
+        rx2 = audio_relay.TcpReceiver(0, codec_rx2, downlink.append, host="127.0.0.1")
         rx2.start()
-        tx2 = relay.TcpSender("127.0.0.1", rx2.port)
+        tx2 = audio_relay.TcpSender("127.0.0.1", rx2.port)
         frames = len(pcm16) // 640
         for i in range(frames):
             tx2.send_audio(codec_tx2.encode(pcm16[i * 640:(i + 1) * 640]))

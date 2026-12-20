@@ -25,12 +25,23 @@ Examples:
 import argparse
 import json
 import os
-import re
-import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
+
+# 単体配備時は repo root 相当 (../..) に musephone/ を配置すること。
+_REPO_ROOT = os.path.abspath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from musephone.common.adb import (  # noqa: E402
+    DEVICE_DOWN,  # noqa: F401 (re-export)
+    SHELL_SPECIAL,  # noqa: F401 (re-export)
+    AdbTarget,
+    escape_input_text,
+)
 
 BASE = Path(__file__).resolve().parent
 STATE = BASE / "state.json"
@@ -94,44 +105,12 @@ def guard(action_name):
     return st
 
 
-# adb reports connection problems on stderr ("adb: device '127.0.0.1:15555'
-# not found", "error: device offline"). Matching stdout too was wrong: a UI
-# dump can contain the word "offline" and used to trigger a pointless
-# disconnect + 2 s stall in the middle of a collection run.
-DEVICE_DOWN = re.compile(
-    r"(?:^|\n)(?:adb: )?(?:error: )?(?:device (?:'[^']*' )?(?:not found|offline)"
-    r"|no devices/emulators found)",
-    re.IGNORECASE,
-)
-
-# `adb shell` runs its argument through the device's sh, and `input text`
-# decodes %s as a space. Escape everything the shell or `input` treats
-# specially so a payload can never become a second command.
-SHELL_SPECIAL = set("\\\"'`$&|;<>()*?[]{}~!#")
+def _log_adb_event(event, **fields):
+    log_event({"event": event, **fields})
 
 
-def escape_input_text(text):
-    out = []
-    for ch in text:
-        if ch == " ":
-            out.append("%s")
-        elif ch in SHELL_SPECIAL:
-            out.append("\\" + ch)
-        else:
-            out.append(ch)
-    return "".join(out)
-
-
-def adb(*args, timeout=30):
-    cmd = [ADB, "-s", SERIAL, *args]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    if r.returncode != 0 and DEVICE_DOWN.search(r.stderr or ""):
-        # One auto-reconnect attempt, then retry the command once.
-        log_event({"event": "auto_reconnect", "during": args[0] if args else ""})
-        subprocess.run([ADB, "connect", SERIAL], capture_output=True, text=True, timeout=60)
-        time.sleep(2)
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    return r
+# -s SERIAL 前置・DEVICE_DOWN 自動再接続 (1回) は common の AdbTarget が担う。
+target = AdbTarget(ADB, SERIAL, on_event=_log_adb_event)
 
 
 def check_stop_markers(text, where):
@@ -166,7 +145,7 @@ def cmd_end(a):
 
 
 def cmd_status(a):
-    r = adb("get-state")
+    r = target.run("get-state")
     print("device state:", (r.stdout or r.stderr).strip())
     print("session:", json.dumps(load_state(), ensure_ascii=False))
 
@@ -174,10 +153,12 @@ def cmd_status(a):
 def cmd_shot(a):
     guard("shot")
     out = BASE / "last_shot.png"
-    r = subprocess.run([ADB, "-s", SERIAL, "exec-out", "screencap", "-p"],
-                       capture_output=True, timeout=180)
+    r = target.run("exec-out", "screencap", "-p", timeout=180, text=False)
     if r.returncode != 0 or not r.stdout:
-        raise SystemExit(f"screencap failed: {r.stderr.decode(errors='replace')[:200]}")
+        err = r.stderr or b""
+        if isinstance(err, bytes):
+            err = err.decode(errors="replace")
+        raise SystemExit(f"screencap failed: {err[:200]}")
     out.write_bytes(r.stdout)
     log_event({"event": "shot", "bytes": len(r.stdout)})
     print(str(out))
@@ -185,8 +166,8 @@ def cmd_shot(a):
 
 def cmd_dump(a):
     guard("dump")
-    adb("shell", "uiautomator", "dump", "/sdcard/window_dump.xml")
-    r = adb("shell", "cat", "/sdcard/window_dump.xml")
+    target.run("shell", "uiautomator", "dump", "/sdcard/window_dump.xml")
+    r = target.run("shell", "cat", "/sdcard/window_dump.xml")
     xml = r.stdout or ""
     check_stop_markers(xml, "ui-dump")
     root = ET.fromstring(xml)
@@ -203,7 +184,7 @@ def cmd_dump(a):
 def cmd_tap(a):
     guard("tap")
     check_current_screen_markers(fresh=True)
-    adb("shell", "input", "tap", str(a.x), str(a.y))
+    target.run("shell", "input", "tap", str(a.x), str(a.y))
     log_event({"event": "tap", "x": a.x, "y": a.y})
 
 
@@ -213,7 +194,7 @@ def cmd_swipe(a):
     # `cat` instead of a multi-second uiautomator dump before every scroll
     # — a collection run swipes up to 16 times).
     check_current_screen_markers()
-    adb("shell", "input", "swipe", str(a.x1), str(a.y1), str(a.x2), str(a.y2), str(a.ms))
+    target.run("shell", "input", "swipe", str(a.x1), str(a.y1), str(a.x2), str(a.y2), str(a.ms))
     log_event({"event": "swipe", "from": [a.x1, a.y1], "to": [a.x2, a.y2]})
 
 
@@ -222,7 +203,7 @@ def cmd_key(a):
     keys = {"back": "4", "home": "3", "enter": "66", "app_switch": "187"}
     if a.name not in keys:
         raise SystemExit(f"key must be one of {sorted(keys)}")
-    adb("shell", "input", "keyevent", keys[a.name])
+    target.run("shell", "input", "keyevent", keys[a.name])
     log_event({"event": "key", "name": a.name})
 
 
@@ -232,7 +213,7 @@ def cmd_launch(a):
         log_event({"event": "launch_rejected", "app": a.app})
         raise SystemExit(f"REJECTED (F12 allowlist): '{a.app}' is not in {sorted(ALLOWLIST)}")
     pkg = ALLOWLIST[a.app]
-    r = adb("shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1")
+    r = target.run("shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1")
     log_event({"event": "launch", "app": a.app, "package": pkg})
     print((r.stdout or r.stderr).strip()[:200])
 
@@ -241,7 +222,7 @@ def cmd_input_text(a):
     guard("input_text")
     if not a.text.isascii():
         raise SystemExit("MVP limitation: non-ASCII text is not supported yet (Japanese input is Phase 2, F7)")
-    adb("shell", "input", "text", escape_input_text(a.text))
+    target.run("shell", "input", "text", escape_input_text(a.text))
     log_event({"event": "input_text", "text": a.text})
 
 
@@ -253,8 +234,8 @@ def check_current_screen_markers(fresh=False):
     `cat` instead of a uiautomator round trip.
     """
     if fresh:
-        adb("shell", "uiautomator", "dump", "/sdcard/window_dump.xml")
-    r = adb("shell", "cat", "/sdcard/window_dump.xml")
+        target.run("shell", "uiautomator", "dump", "/sdcard/window_dump.xml")
+    r = target.run("shell", "cat", "/sdcard/window_dump.xml")
     if r.stdout:
         check_stop_markers(r.stdout, "pre-action dump")
 

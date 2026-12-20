@@ -37,7 +37,8 @@ import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from relay import OpusCodec, FRAME_SAMPLES
+from codec import OpusCodec
+from dsp import FRAME_SAMPLES, FRAME_MS
 from wire import FrameChannel, TYPE_AUDIO, BATCH_FRAMES
 from event_log import EventLog, sanitize
 from metrics import JitterEstimator, TimingTracker
@@ -52,6 +53,7 @@ from bt import (  # noqa: F401 (再エクスポート)
     bt_disconnect, set_discoverable_pairable, recover_controller,
     _node_center, parse_tap_target, xperia_tap_connect, go_home,
     ScoWatchdog, BtResetter, audio_action, has_sco_nodes,
+    SCO_WATCHDOG_TIMEOUT_S,
     BTMON_KEYWORDS, filter_btmon_lines, prune_btmon_files, BtmonCapture,
 )
 from android import (  # noqa: F401 (再エクスポート)
@@ -71,6 +73,9 @@ PW_BASE_ARGS = ("--raw", "--rate", "16000", "--channels", "1", "--format", "s16"
 FRAME_BYTES = FRAME_SAMPLES * 2
 EXTERNAL_WATCHDOG_INITIAL_S = 120.0
 EXTERNAL_WATCHDOG_AFTER_DONE_S = 45.0
+PLAY_QUEUE_MAX_FRAMES = 150
+PLAY_RESUME_FRAMES = 5
+PREBUFFER_FRAMES_DEFAULT = 25
 SESSION_MAX_S = 420
 _LOG_PATH = os.path.join(HERE, "pi-bridge.log")
 try:  # ログローテーション相当: 1MB超えたら1世代だけ退避
@@ -128,7 +133,7 @@ def run_precheck(bridge):
 
 
 class Bridge:
-    def __init__(self, link, prebuffer_frames=25, token=None,
+    def __init__(self, link, prebuffer_frames=PREBUFFER_FRAMES_DEFAULT, token=None,
                  raw_dir=None, capture_btmon=False):
         self._rec_restart_lock = threading.Lock()
         self.link = link
@@ -224,7 +229,7 @@ class Bridge:
         self.ai_arrival.note_frame(self.now())
         self.stats["ai_frames"] += 1
         self.ai_raw.write(pcm)
-        if self.play_q.qsize() > 150:  # 3秒超は古い方を捨てる
+        if self.play_q.qsize() > PLAY_QUEUE_MAX_FRAMES:  # 3秒超は古い方を捨てる
             try:
                 self.play_q.get_nowait()
                 self.stats["play_dropped"] += 1
@@ -474,7 +479,7 @@ class Bridge:
         while not self.stop and self.play_proc is proc:
             # 初回は500msプリバッファ (ジッタ実測で最良)。アンダーラン後の再開は100msで
             # (フル再バッファは長い無音を挿入し逆効果: 2026-12-20実測)
-            resume = self.prebuffer_frames if not started else 5
+            resume = self.prebuffer_frames if not started else PLAY_RESUME_FRAMES
             if not prebuffered and self.play_q.qsize() < resume:
                 pcm = silence
             else:
@@ -776,13 +781,13 @@ def main():
     ap.add_argument("--bind", default=None,
                     help="待ち受けアドレス (既定: tailscale ip -4)")
     ap.add_argument("--port", type=int, default=19001)
-    ap.add_argument("--prebuffer-ms", type=int, default=500)
+    ap.add_argument("--prebuffer-ms", type=int, default=PREBUFFER_FRAMES_DEFAULT * FRAME_MS)
     a = ap.parse_args()
     if not a.serve:
         ap.error("--serve が必要")
     # SSH切断等のSIGHUPで死なない (2026-12-20再テスト失敗の死因対策)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
-    prebuffer = max(0, a.prebuffer_ms // 20)
+    prebuffer = max(0, a.prebuffer_ms // FRAME_MS)
     bind = a.bind
     if not bind:
         bind = subprocess.run(["tailscale", "ip", "-4"],

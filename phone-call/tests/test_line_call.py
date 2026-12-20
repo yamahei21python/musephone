@@ -29,11 +29,33 @@ class TestLineDial(unittest.TestCase):
         cmd = run.call_args[0][0]
         expected = (
             f"LINE_FRIEND_NAME={shlex.quote(name)} "
-            "python3 ~/musephone-call/line_dial_pi.py")
+            "python3 ~/musephone/phone-call/line_dial_pi.py")
         self.assertEqual(cmd[-1], expected)
         self.assertIn("LINE_FRIEND_NAME='山田 太郎 (テスト)'", cmd[-1])
         self.assertEqual(run.call_args[1]["timeout"], 180)
         self.assertEqual(logs[0][0], "line_dial_pi")
+
+    def test_remote_dir_env_override(self):
+        import importlib
+        name = "山田 太郎"
+        done = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout="LINE_VOICE_CALL_TAPPED\n",
+            stderr="")
+        env = {"LINE_FRIEND_NAME": name,
+               "MUSEPHONE_PI_DIR": "/opt/musephone/phone-call"}
+        try:
+            with mock.patch.dict(os.environ, env):
+                importlib.reload(line_call)
+                with mock.patch.object(line_call.subprocess, "run",
+                                       return_value=done) as run:
+                    line_call.line_dial(lambda k, d="": None)
+            cmd = run.call_args[0][0]
+            self.assertEqual(
+                cmd[-1],
+                f"LINE_FRIEND_NAME={shlex.quote(name)} "
+                "python3 /opt/musephone/phone-call/line_dial_pi.py")
+        finally:
+            importlib.reload(line_call)
 
     def test_ssh_options_include_identity_and_batch_mode(self):
         run, _ = self._run(stdout="LINE_VOICE_CALL_TAPPED\n")

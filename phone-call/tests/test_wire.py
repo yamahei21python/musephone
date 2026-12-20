@@ -8,7 +8,7 @@ import unittest
 
 import helpers  # noqa: F401
 import wire
-from relay import LEN, pack_frame, unpack_frame
+from wire import LEN, pack_frame, unpack_frame
 
 
 class TestFrameChannel(unittest.TestCase):

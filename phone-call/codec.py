@@ -1,6 +1,6 @@
 """Opus コーデック (libopus ctypes バックエンド + PCM モック)
 
-relay.py から切り出し。挙動・メソッド・引数・bitrate既定は不変。
+audio_relay.py から切り出し。挙動・メソッド・引数・bitrate既定は不変。
 - macOS/Linux 両対応: ライブラリ探索は環境変数 MUSEPHONE_OPUS_LIB →
   ctypes.util.find_library("opus") → 候補名の順。
 - ライブラリ解決は OpusCodec インスタンス生成時のみ行う (import 副作用なし)。
@@ -13,7 +13,7 @@ from dsp import SAMPLE_RATE, FRAME_MS, FRAME_SAMPLES
 
 # 注意: ここは 24000 のまま残す。DESIGN.md の 16kbps と不一致だが、
 # 実通話の既定値として使われてきたため変更しない (稼働箇所は
-# OpusCodec(bitrate=16000) を明示)。relay.BITRATE=16000 とは別物。
+# OpusCodec(bitrate=16000) を明示)。audio_relay.BITRATE=16000 とは別物。
 BITRATE = 24000
 
 # libopus 定数 (値は opus_defines.h 準拠)

@@ -231,3 +231,93 @@ def verify(keyword, timeout=0, adb_fn=None):
                           timeout=timeout, adb_fn=adb_fn)
         return hit
     return find_contains(dump_nodes(adb_fn), (keyword,))
+
+
+# adb reports connection problems on stderr ("adb: device '127.0.0.1:15555'
+# not found", "error: device offline"). Matching stdout too was wrong: a UI
+# dump can contain the word "offline" and used to trigger a pointless
+# disconnect + 2 s stall in the middle of a collection run.
+DEVICE_DOWN = re.compile(
+    r"(?:^|\n)(?:adb: )?(?:error: )?(?:device (?:'[^']*' )?(?:not found|offline)"
+    r"|no devices/emulators found)",
+    re.IGNORECASE,
+)
+
+# `adb shell` runs its argument through the device's sh, and `input text`
+# decodes %s as a space. Escape everything the shell or `input` treats
+# specially so a payload can never become a second command.
+SHELL_SPECIAL = set("\\\"'`$&|;<>()*?[]{}~!#")
+
+
+def escape_input_text(text):
+    out = []
+    for ch in text:
+        if ch == " ":
+            out.append("%s")
+        elif ch in SHELL_SPECIAL:
+            out.append("\\" + ch)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _stderr_str(r):
+    err = r.stderr or ""
+    if isinstance(err, bytes):
+        return err.decode(errors="replace")
+    return err
+
+
+class AdbTarget:
+    """特定の adb 実行ファイル/端末シリアルに紐付いた adb ランナー。"""
+
+    def __init__(self, adb_path="adb", serial=None, reconnect=None,
+                 on_event=None, connect_timeout=60):
+        self.adb_path = adb_path
+        self.serial = serial
+        self.reconnect = self.connect if reconnect is None else reconnect
+        self.on_event = on_event
+        self.connect_timeout = connect_timeout
+
+    def _cmd(self, args, use_serial=True):
+        cmd = [self.adb_path]
+        if use_serial and self.serial:
+            cmd += ["-s", self.serial]
+        return cmd + list(args)
+
+    def run(self, *args, timeout=30, text=True, use_serial=True, retry=True):
+        """adb を実行し CompletedProcess を返す。
+
+        rc≠0 かつ stderr が DEVICE_DOWN かつ retry なら、on_event 通知 →
+        reconnect() → 2秒待ち → 同じコマンドを1回だけ再実行する。
+        """
+        cmd = self._cmd(args, use_serial=use_serial)
+        kw = {"capture_output": True, "timeout": timeout}
+        if text:
+            kw["text"] = True
+        r = subprocess.run(cmd, **kw)
+        if retry and r.returncode != 0 and DEVICE_DOWN.search(_stderr_str(r)):
+            if self.on_event:
+                self.on_event("auto_reconnect", during=args[0] if args else "")
+            self.reconnect()
+            time.sleep(2)
+            r = subprocess.run(cmd, **kw)
+        return r
+
+    def __call__(self, *args, timeout=30):
+        """adb() 互換: stdout を返し、rc≠0 で RuntimeError。"""
+        r = self.run(*args, timeout=timeout)
+        if r.returncode != 0:
+            detail = (r.stderr or r.stdout or "").strip()
+            raise RuntimeError(
+                f"adb failed rc={r.returncode}"
+                + (f": {detail}" if detail else ""))
+        return r.stdout
+
+    def connect(self, timeout=None):
+        return self.run("connect", self.serial, use_serial=False,
+                        retry=False, timeout=timeout or self.connect_timeout)
+
+    def disconnect(self, timeout=20):
+        return self.run("disconnect", self.serial, use_serial=False,
+                        retry=False, timeout=timeout)

@@ -3,7 +3,7 @@ import sys
 import unittest
 
 import helpers  # noqa: F401
-from pi_bridge import ScoWatchdog
+from pi_bridge import ScoWatchdog, SCO_WATCHDOG_TIMEOUT_S
 
 
 class TestScoWatchdog(unittest.TestCase):
@@ -16,7 +16,7 @@ class TestScoWatchdog(unittest.TestCase):
     def test_timeout_only_no_profile_switch(self):
         # 通話中のプロファイル切替はeSCO競合を踏むため廃止 (2026-12-20)。
         # 5秒時点では何もせず、12秒でtimeoutのみ。
-        w = ScoWatchdog(timeout_after=12.0)
+        w = ScoWatchdog(timeout_after=SCO_WATCHDOG_TIMEOUT_S)
         w.start(0.0)
         self.assertIsNone(w.update(4.9, False))
         self.assertIsNone(w.update(5.0, False))

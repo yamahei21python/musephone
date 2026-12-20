@@ -9,7 +9,7 @@
 - フレーム: 20ms Opus mono 16kHz 16kbps (両側とも OpusCodec(bitrate=16000)、
   DESIGN.mdに16kbpsと明記)。
 - ヘッダ 12byte: magic(2) ver(1) type(1) seq(4) timestamp_ms(4)
-- コーデックは差し替え可能: OpusCodec (libopus ctypes) / PcmMockCodec。
+- コーデックは codec.py (OpusCodec / PcmMockCodec) を別途 import すること。
 """
 import os
 import socket
@@ -21,26 +21,16 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from dsp import SAMPLE_RATE, FRAME_MS, FRAME_SAMPLES
-from musephone.common.framing import (  # noqa: F401 (再エクスポート)
-    MAGIC,
-    VERSION,
+from musephone.common.framing import (
+    LEN,
     TYPE_AUDIO,
     TYPE_BYE,
-    TYPE_CTRL,
-    HEADER,
-    LEN,
     pack_frame,
     unpack_frame,
 )
 
 # 実運用は両側とも OpusCodec(bitrate=16000) 指定、DESIGN.mdも16kbps。
 BITRATE = 16000
-
-
-# コーデックは codec.py へ移設 (macOS/Linux 両対応の libopus 解決込み)。
-# 既存の import 互換のため再エクスポートする。
-from codec import OpusCodec, PcmMockCodec, make_codec
 
 
 # ---- TCP transport (本番採用) ----

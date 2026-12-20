@@ -31,6 +31,7 @@ from ws_framing import encode_frame, try_take_frame
 sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
 
 LIVE_HOST = "generativelanguage.googleapis.com"
+LIVE_CONNECT_TIMEOUT_S = 20
 LIVE_PATH = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 
 # WebSocket フレーミング定数 (RFC6455)
@@ -38,13 +39,6 @@ WS_OP_TEXT = 0x1
 WS_OP_CLOSE = 0x8
 WS_OP_PING = 0x9
 WS_OP_PONG = 0xA
-WS_FIN_FLAG = 0x80
-WS_MASK_FLAG = 0x80
-WS_OPCODE_MASK = 0x0F
-WS_LEN_MASK = 0x7F
-WS_LEN_EXT16 = 126
-WS_LEN_EXT64 = 127
-WS_LEN_EXT16_MAX = 1 << 16  # 16bit拡張長で表せる上限
 WS_RECV_CHUNK = 65536
 WS_RECV_SLICE_S = 0.05
 WS_CLOSE_CODE_LEN = 2
@@ -574,7 +568,7 @@ class RealLiveClient:
                 f"setup not completed: {json.dumps(msg)[:WS_BODY_MAX]} close={close}")
         return msg
 
-    def connect(self, timeout=20):
+    def connect(self, timeout=LIVE_CONNECT_TIMEOUT_S):
         self.sock = self._open_tls(timeout)
         self.sock.settimeout(timeout)
         self._ws_handshake()

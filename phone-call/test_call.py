@@ -22,7 +22,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gemini_live import (RealLiveClient,
                          connect_with_retry, mask_handle,
                          parse_server_message, resample_24k_to_16k)
-from relay import OpusCodec, FRAME_SAMPLES
+from codec import OpusCodec
+from dsp import FRAME_SAMPLES
 from wire import BATCH_FRAMES, TYPE_AUDIO, FrameChannel
 from event_log import EventLog, sanitize
 from audio_input import InputProcessor, dither_frame
@@ -46,6 +47,7 @@ MAX_SECONDS = 300
 # (povo通話料30秒単位・無音通話を長引かせない)。
 LIVE_RECONNECT_MAX = 2
 LIVE_RECONNECT_BUDGET_S = 15.0
+LIVE_RECONNECT_CONNECT_TIMEOUT_S = 10.0
 # 再接続中に保持する相手音声の上限 (20ms×50=1.0秒)。
 # 旧750フレーム (15秒) は復帰時のflushが長期burstとなり送信/MACを
 # 詰まらせたため、最新1秒だけ残して古いものから捨てる。
@@ -502,7 +504,7 @@ class Orchestrator:
     def _reconnect_open_client(self, attempt, handle, fail_event):
         client = RealLiveClient(self.live_job, resumption_handle=handle)
         try:
-            client.connect(timeout=10)
+            client.connect(timeout=LIVE_RECONNECT_CONNECT_TIMEOUT_S)
         except Exception as e:
             self.log(fail_event,
                      f"attempt {attempt} handle="

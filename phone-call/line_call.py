@@ -20,7 +20,7 @@ import sys
 from test_call import Orchestrator
 from pi_ssh import ssh_base
 
-REMOTE_DIR = "~/musephone-call"
+REMOTE_DIR = os.environ.get("MUSEPHONE_PI_DIR", "~/musephone/phone-call")
 SSH_TIMEOUT = 180
 
 

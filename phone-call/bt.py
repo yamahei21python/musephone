@@ -119,6 +119,9 @@ def bt_connected():
     return "Device " in out
 
 
+SCO_WATCHDOG_TIMEOUT_S = 12.0
+
+
 class ScoWatchdog:
     """発信後SCOノード未出現の検出 (純粋ロジック、モックテスト可能)。
 
@@ -129,7 +132,7 @@ class ScoWatchdog:
     (2026-12-20)。対策は発信前のBT完全再接続 (BtResetter) 側で行う。
     """
 
-    def __init__(self, timeout_after=12.0):
+    def __init__(self, timeout_after=SCO_WATCHDOG_TIMEOUT_S):
         self.timeout_after = timeout_after
         self.dial_at = None
         self.timed_out = False

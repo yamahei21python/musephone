@@ -185,11 +185,11 @@ class TestBridgeLine(unittest.TestCase):
             b.on_ctrl({"cmd": "auth", "token": "secret-token"})
             b.on_ctrl({"cmd": "arm_external", "approved": True})
             self.assertTrue(b.external)
-            self.assertEqual(b.watchdog.timeout_after, 120.0)
+            self.assertEqual(b.watchdog.timeout_after, pi_bridge.EXTERNAL_WATCHDOG_INITIAL_S)
             b.watchdog.dial_at = 1.0
             with mock.patch.object(b.elog, "emit") as emit:
                 b.on_ctrl({"cmd": "external_dial_done"})
-            self.assertEqual(b.watchdog.timeout_after, 45.0)
+            self.assertEqual(b.watchdog.timeout_after, pi_bridge.EXTERNAL_WATCHDOG_AFTER_DONE_S)
             self.assertNotEqual(b.watchdog.dial_at, 1.0)
             emit.assert_any_call("external_dial_done", {})
             self.assertIn("external_dial_done", b.timing.marks)

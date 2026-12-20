@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pi⇔VM フレーミング送受信の単一実装。
 
-relay.pack_frame 形式 (長さプレフィックス+フレーム) を Pi側
+audio_relay.pack_frame 形式 (長さプレフィックス+フレーム) を Pi側
 (pi_bridge.Link) と VM側 (test_call.Orchestrator) で共用する。
 実体は musephone.common.framing。stdlib のみ。
 """
