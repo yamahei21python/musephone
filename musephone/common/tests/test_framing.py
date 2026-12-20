@@ -1,5 +1,6 @@
 """framing フレームプロトコル / FrameChannel のテスト (fake socket のみ)。"""
 import json
+import socket
 import threading
 import time
 import unittest
@@ -204,6 +205,20 @@ class FrameChannelSendTest(unittest.TestCase):
         self.assertEqual([f[1] for f in frames], [1, 2])
         self.assertEqual([f[3] for f in frames], [b"1", b"2"])
         self.assertEqual(ch.seq, 3)
+
+    def test_attach_tunes_socket_with_configured_sndbuf(self):
+        sock = mock.Mock()
+        ch = framing.FrameChannel(None, t0=0.0, sndbuf_bytes=12345)
+        ch.attach(sock)
+        sock.setsockopt.assert_called_once_with(
+            socket.SOL_SOCKET, socket.SO_SNDBUF, 12345)
+
+    def test_attach_default_sndbuf_is_constant(self):
+        sock = mock.Mock()
+        ch = framing.FrameChannel(None, t0=0.0)
+        ch.attach(sock)
+        sock.setsockopt.assert_called_once_with(
+            socket.SOL_SOCKET, socket.SO_SNDBUF, framing.SNDBUF_BYTES)
 
 
 class FrameChannelRecvTest(unittest.TestCase):

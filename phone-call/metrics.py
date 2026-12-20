@@ -1,3 +1,9 @@
+"""時間計測・統計集計 (VM/Pi共通)。
+
+分布は上限付き保持 (実体: musephone.common.stats)、推移は1秒バケット、
+イベント種別はカウント集計。秘密・電話番号はここでは扱わない
+(呼び出し側で sanitize 済みの値だけ渡す)。
+"""
 import json
 import os
 import sys

@@ -49,6 +49,7 @@ class FrameChannel:
     sock: 接続済みソケット (None可、後から代入)。
     t0: タイムスタンプ基点 (monotonic秒)。
     max_audio_age_ms: 送信キュー保持上限。これより古い音声は破棄。
+    sndbuf_bytes: SO_SNDBUF に設定する送信バッファ上限 (既定 SNDBUF_BYTES)。
     """
 
     def __init__(self, sock, t0=None, max_audio_age_ms=None,
@@ -59,7 +60,8 @@ class FrameChannel:
         self.send_lock = threading.Lock()
         self.sent_bytes = 0
         self.recv_bytes = 0
-        self.last_seq = None  # 直近に unpack したフレームの seq
+        self.sndbuf_bytes = sndbuf_bytes
+        self.last_seq = None  # 直近に受信した TYPE_AUDIO の seq (ctrl/bye では更新しない)
         self.last_audio_seq = None
         self.last_audio_ts_ms = None
         self.last_recv_t = None        # monotonic秒 (相対でなく絶対)
@@ -86,7 +88,7 @@ class FrameChannel:
         self.queue_max_depth = 0
         self.queue_wait_ms = Distribution()
         if sock is not None:
-            self._tune_socket(sock, sndbuf_bytes)
+            self._tune_socket(sock, self.sndbuf_bytes)
 
     def _tune_socket(self, sock, sndbuf_bytes):
         try:
@@ -98,7 +100,7 @@ class FrameChannel:
     def attach(self, sock):
         """後からソケットを接続する (VM側: 接続後に代入)。"""
         self.sock = sock
-        self._tune_socket(sock, SNDBUF_BYTES)
+        self._tune_socket(sock, self.sndbuf_bytes)
 
     def _rel(self):
         return time.monotonic() - self.t0
