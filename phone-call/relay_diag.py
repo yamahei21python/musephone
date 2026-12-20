@@ -169,38 +169,49 @@ class FrameAgeEstimator:
 
 # Linux struct tcp_info 先頭部分 (kernel 4.x以降で安定している範囲)。
 # 取得できた長さの範囲だけ読む。
+# 先頭は __u8 x8 (state/ca_state/retransmits/probes/backoff/options/
+# wscale/app_limited) なので最初の __u32 (tcpi_rto) は offset 8。
+# 2026-12-21: 旧表は __u32 群が一律 +8 ずれていて、rtt_us (本来68) の
+# 位置76で snd_ssthresh (=2147483647) を読み rtt_ms=2147483.65 という
+# 異常値になっていた。arm64/x86_64 共通レイアウトでアーキテクチャ差ではない。
 _TCP_INFO_FIELDS = [
     # (offset, format, name)
     (0, "B", "state"),
-    (16, "I", "rto_us"),
-    (20, "I", "ato_us"),
-    (24, "I", "snd_mss"),
-    (28, "I", "rcv_mss"),
-    (32, "I", "unacked"),
-    (36, "I", "sacked"),
-    (40, "I", "lost"),
-    (44, "I", "retrans"),
-    (48, "I", "fackets"),
-    (56, "I", "last_data_recv_ms"),
-    (64, "I", "last_ack_recv_ms"),
-    (68, "I", "pmtu"),
-    (72, "I", "rcv_ssthresh"),
-    (76, "I", "rtt_us"),
-    (80, "I", "rttvar_us"),
-    (84, "I", "snd_ssthresh"),
-    (88, "I", "snd_cwnd"),
-    (92, "I", "advmss"),
-    (96, "I", "reordering"),
-    (100, "I", "rcv_rtt_us"),
-    (104, "I", "rcv_space"),
-    (108, "I", "total_retrans"),
+    (8, "I", "rto_us"),
+    (12, "I", "ato_us"),
+    (16, "I", "snd_mss"),
+    (20, "I", "rcv_mss"),
+    (24, "I", "unacked"),
+    (28, "I", "sacked"),
+    (32, "I", "lost"),
+    (36, "I", "retrans"),
+    (40, "I", "fackets"),
+    (44, "I", "last_data_sent_ms"),
+    (48, "I", "last_ack_sent_ms"),
+    (52, "I", "last_data_recv_ms"),
+    (56, "I", "last_ack_recv_ms"),
+    (60, "I", "pmtu"),
+    (64, "I", "rcv_ssthresh"),
+    (68, "I", "rtt_us"),
+    (72, "I", "rttvar_us"),
+    (76, "I", "snd_ssthresh"),
+    (80, "I", "snd_cwnd"),
+    (84, "I", "advmss"),
+    (88, "I", "reordering"),
+    (92, "I", "rcv_rtt_us"),
+    (96, "I", "rcv_space"),
+    (100, "I", "total_retrans"),
+    (104, "Q", "pacing_rate_bps"),
+    (112, "Q", "max_pacing_rate_bps"),
     (120, "Q", "bytes_acked"),
     (128, "Q", "bytes_received"),
     (136, "I", "segs_out"),
     (140, "I", "segs_in"),
-    (148, "I", "data_segs_out"),
+    (144, "I", "notsent_bytes"),
+    (148, "I", "min_rtt_us"),
     (152, "I", "data_segs_in"),
-    (156, "I", "delivery_rate_bps"),
+    (156, "I", "data_segs_out"),
+    (160, "Q", "delivery_rate_bps"),
 ]
 
 
@@ -210,10 +221,13 @@ def parse_tcp_info(raw):
         return None
     out = {}
     for offset, fmt, name in _TCP_INFO_FIELDS:
-        size = struct.calcsize(fmt)
+        # "=" = ネイティブバイトオーダー・標準サイズ・アライメントなし。
+        # TCP_INFOはホストバイトオーダーで返る。アーキテクチャ間の
+        # アライメント差を持ち込まないため "@" は使わない。
+        size = struct.calcsize("=" + fmt)
         if offset + size > len(raw):
             continue
-        out[name] = struct.unpack_from(fmt, raw, offset)[0]
+        out[name] = struct.unpack_from("=" + fmt, raw, offset)[0]
     if "rtt_us" in out:
         out["rtt_ms"] = round(out["rtt_us"] / 1000.0, 2)
     if "rttvar_us" in out:

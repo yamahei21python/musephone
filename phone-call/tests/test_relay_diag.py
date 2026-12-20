@@ -65,18 +65,37 @@ class TestFrameAge(unittest.TestCase):
 
 class TestTcpInfo(unittest.TestCase):
     def test_parse(self):
+        # linux/tcp.h struct tcp_info の実レイアウト (先頭 __u8 x8)。
         raw = bytearray(256)
         raw[0] = 1
-        struct.pack_into("I", raw, 32, 3)      # unacked
-        struct.pack_into("I", raw, 44, 1)      # retrans
-        struct.pack_into("I", raw, 76, 150000)  # rtt_us
-        struct.pack_into("I", raw, 88, 10)     # snd_cwnd
-        struct.pack_into("I", raw, 108, 5)     # total_retrans
-        struct.pack_into("I", raw, 148, 100)   # data_segs_out
+        struct.pack_into("=I", raw, 8, 201000)   # rto_us
+        struct.pack_into("=I", raw, 24, 3)       # unacked
+        struct.pack_into("=I", raw, 36, 1)       # retrans
+        struct.pack_into("=I", raw, 68, 150000)  # rtt_us
+        struct.pack_into("=I", raw, 72, 20000)   # rttvar_us
+        # snd_ssthresh は無限大相当 2147483647 が入る。rtt と取り違えると
+        # rtt_ms=2147483.65 の異常値になる (2026-12-21 回帰)。
+        struct.pack_into("=I", raw, 76, 2147483647)
+        struct.pack_into("=I", raw, 80, 10)      # snd_cwnd
+        struct.pack_into("=I", raw, 100, 5)      # total_retrans
+        struct.pack_into("=Q", raw, 120, 123456)  # bytes_acked
+        struct.pack_into("=I", raw, 148, 120000)  # min_rtt_us
+        struct.pack_into("=I", raw, 152, 90)     # data_segs_in
+        struct.pack_into("=I", raw, 156, 100)    # data_segs_out
+        struct.pack_into("=Q", raw, 160, 987654)  # delivery_rate_bps
         d = relay_diag.parse_tcp_info(bytes(raw))
         self.assertEqual(d["rtt_ms"], 150.0)
+        self.assertEqual(d["rttvar_ms"], 20.0)
+        self.assertEqual(d["snd_ssthresh"], 2147483647)
         self.assertEqual(d["snd_cwnd"], 10)
         self.assertEqual(d["unacked"], 3)
+        self.assertEqual(d["retrans"], 1)
+        self.assertEqual(d["total_retrans"], 5)
+        self.assertEqual(d["bytes_acked"], 123456)
+        self.assertEqual(d["min_rtt_us"], 120000)
+        self.assertEqual(d["data_segs_in"], 90)
+        self.assertEqual(d["data_segs_out"], 100)
+        self.assertEqual(d["delivery_rate_bps"], 987654)
 
     def test_tracker_retrans_rate(self):
         tr = relay_diag.TcpStatsTracker()
@@ -94,6 +113,28 @@ class TestTcpInfo(unittest.TestCase):
         finally:
             a.close(); b.close()
         self.assertIsNone(relay_diag.tcp_snapshot(None))
+
+    def test_snapshot_real_tcp_loopback(self):
+        # 実TCPソケットで rtt_ms が異常値 (2147483.65) にならないこと。
+        srv = socket.socket()
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        try:
+            cli = socket.create_connection(srv.getsockname(), timeout=5)
+            conn, _ = srv.accept()
+            try:
+                cli.sendall(b"x" * 1000)
+                conn.recv(1000)
+                snap = relay_diag.tcp_snapshot(cli)
+                self.assertIsNotNone(snap.get("rtt_ms"))
+                self.assertLess(snap["rtt_ms"], 1000)
+                self.assertGreater(snap.get("snd_mss", 0), 0)
+                self.assertGreater(snap.get("snd_cwnd", 0), 0)
+            finally:
+                cli.close(); conn.close()
+        finally:
+            srv.close()
 
 
 class TestPath(unittest.TestCase):
