@@ -45,6 +45,10 @@ MAX_SECONDS = 300
 # (povo通話料30秒単位・無音通話を長引かせない)。
 LIVE_RECONNECT_MAX = 2
 LIVE_RECONNECT_BUDGET_S = 15.0
+# 再接続中に保持する相手音声の上限 (20ms×50=1.0秒)。
+# 旧750フレーム (15秒) は復帰時のflushが長期burstとなり送信/MACを
+# 詰まらせたため、最新1秒だけ残して古いものから捨てる。
+RECONNECT_BUFFER_MAX_FRAMES = 50
 
 PROMPT = """あなたは電話のテスト通話をしているAIアシスタントです。
 相手はこのシステムの開発者本人で、音声の往復テストに協力しています。
@@ -188,6 +192,9 @@ def write_wav(path, pcm16k):
 
 
 class Orchestrator:
+    # object.__new__(Orchestrator) 経路でも _live_lock が存在するよう既定を置く
+    _live_lock = threading.Lock()
+
     def __init__(self, dial, prebuffer_ms=500,
                  approved=False, number=NUMBER, prompt=PROMPT,
                  save_prefix="test-call", title="テスト発信記録",
@@ -272,6 +279,7 @@ class Orchestrator:
         self.live_job = None
         self.live_reconnects = 0
         self.live_reconnecting = False
+        self._live_lock = threading.Lock()
         self.live_disconnects = []
         self.live_usage = None
         self._live_audio_buffer = []  # 再接続中の相手音声 (上限付き)
@@ -418,11 +426,13 @@ class Orchestrator:
                 # 微小ディザに置換 (2026-12-20実測)
                 out_pcm = dither_frame(len(out_pcm) // 2)
             if self.live is None:
-                # Live再接続中: 相手音声を上限付きで保持し、
-                # 再接続後にまとめて送る (第一声・回答を落とさない)
-                if self.live_reconnecting and \
-                        len(self._live_audio_buffer) < 750:
+                # Live再接続中: 相手音声を上限1秒で保持し (最新を残す)、
+                # 再接続後に20msペースで流す (第一声・回答を落とさない)
+                if self.live_reconnecting:
                     self._live_audio_buffer.append(out_pcm)
+                    if len(self._live_audio_buffer) > \
+                            RECONNECT_BUFFER_MAX_FRAMES:
+                        del self._live_audio_buffer[0]
                 continue
             try:
                 self.live.send_audio(out_pcm)
@@ -536,27 +546,32 @@ class Orchestrator:
         新規接続+会話要約テキストで引き継ぐ。相手を待たせる上限は
         LIVE_RECONNECT_BUDGET_S。再接続中は相手音声をバッファする。
         """
-        if self.call_ended.is_set() or self.live_reconnecting:
-            return
-        old = self.live
-        handle = getattr(old, "resumption_handle", None)
-        record = {"t_s": round(self.now(), 2), "why": str(why)[:200],
-                  "close_info": close_info,
-                  "handle": mask_handle(handle),
-                  "stage": self.stage_tracker.stage}
-        self.live_disconnects.append(record)
-        self.elog.emit("live_disconnected", record)
-        self.log("live_disconnected", record)
-        self.live = None
+        with self._live_lock:
+            if self.call_ended.is_set() or self.live_reconnecting:
+                return
+            old = self.live
+            handle = getattr(old, "resumption_handle", None)
+            record = {"t_s": round(self.now(), 2), "why": str(why)[:200],
+                      "close_info": close_info,
+                      "handle": mask_handle(handle),
+                      "stage": self.stage_tracker.stage}
+            self.live_disconnects.append(record)
+            self.elog.emit("live_disconnected", record)
+            self.log("live_disconnected", record)
+            self.live = None
+            exhausted = self.live_reconnects >= LIVE_RECONNECT_MAX
+            if not exhausted:
+                # 判定とセットをロック内で一体化 (音声/recvスレッドの
+                # 同時突入による再接続2本を防ぐ)
+                self.live_reconnecting = True
         if old is not None:
             try:
                 old.close()
             except Exception:
                 pass
-        if self.live_reconnects >= LIVE_RECONNECT_MAX:
+        if exhausted:
             self._live_lost(f"reconnect_exhausted: {why}")
             return
-        self.live_reconnecting = True
         threading.Thread(target=self._live_reconnect,
                          args=(handle,), daemon=True).start()
 
@@ -585,6 +600,13 @@ class Orchestrator:
                         handle = None  # 次は新規接続+文脈引き継ぎ
                     continue
                 self.live = client
+                # 死んだセッションの状態を持ち越さない:
+                # narration保留/未送信バッファ/再生終了見込みを初期化
+                self.narration_filter = NarrationFilter()
+                self._ai_buf = b""
+                self.ai_batch = []
+                self.echo_mute.ai_playout_end = None
+                self.log("live_reconnect_state_reset")
                 self._live_send_error_logged = False
                 self.log("live_reconnected",
                          f"attempt {attempt} resumed={bool(handle)} "
@@ -592,14 +614,19 @@ class Orchestrator:
                 self.elog.emit("live_reconnected", {
                     "attempt": attempt, "resumed": bool(handle),
                     "wait_s": round(self.now() - started, 2)})
-                # 再接続中の相手音声を先に流す
+                # 再接続中の相手音声を先に流す。1フレーム20msペースで
+                # 送り、復帰直後のburst/詰まりを防ぐ。
                 buffered, self._live_audio_buffer = \
                     self._live_audio_buffer, []
-                for pcm in buffered:
+                for i, pcm in enumerate(buffered):
+                    if self.call_ended.is_set() or self.live is not client:
+                        break
                     try:
                         client.send_audio(pcm)
                     except Exception:
                         break
+                    if i < len(buffered) - 1:
+                        time.sleep(0.02)
                 # 続きを促す。ただし応答前 (ゲート解放前) は促し自体が
                 # 呼出音への発話を引き起こすため送らない (job=10)。
                 # handle再開なら文脈は残り、新規接続でも台本が名乗り
@@ -620,8 +647,11 @@ class Orchestrator:
                         client.send_client_turn(self._context_handoff_text())
                 except Exception as e:
                     self.log("live_reconnect_context_error", e)
+                # 新recvループが即エラーになっても次の再接続を
+                # 受け付けられるよう、成功処理を終えてから下ろす
+                self.live_reconnecting = False
                 threading.Thread(target=self.live_recv_loop,
-                                 daemon=True).start()
+                                 args=(client,), daemon=True).start()
                 return
             self._live_lost("reconnect_failed")
         finally:
@@ -680,23 +710,31 @@ class Orchestrator:
         return True
 
     # ---- Live -> Pi ----
-    def live_recv_loop(self):
-        while not self.call_ended.is_set():
+    def live_recv_loop(self, client=None):
+        """Live受信ループ。clientを固定して動的参照による
+        古いループの誤切断/新セッション破壊を防ぐ。"""
+        if client is None:
+            client = self.live
+        while not self.call_ended.is_set() and self.live is client:
             try:
-                msg = self.live.recv_json(timeout=2)
+                msg = client.recv_json(timeout=2)
             except (socket.timeout, TimeoutError):
                 continue
             except Exception as e:
                 close = getattr(e, "close_info", None) or \
-                    getattr(self.live, "close_info", None)
+                    getattr(client, "close_info", None)
                 if self.dial_requested:
+                    if self.live is not client:
+                        return
                     self._on_live_disconnect(f"recv_error: {e}", close)
                 else:
                     self.log("live_recv_error", f"{e} close={close}")
                 return
             if msg is None:
-                close = getattr(self.live, "close_info", None)
+                close = getattr(client, "close_info", None)
                 if self.dial_requested:
+                    if self.live is not client:
+                        return
                     self._on_live_disconnect(f"closed: {close}", close)
                 else:
                     self.log("live_closed", close)
@@ -901,7 +939,8 @@ class Orchestrator:
         self.live = live
         self.timing.mark("live_setup_end", self.now())
         self.log("live_setup_complete", f"{time.monotonic() - t:.2f}s")
-        threading.Thread(target=self.live_recv_loop, daemon=True).start()
+        threading.Thread(target=self.live_recv_loop, args=(live,),
+                         daemon=True).start()
         self.silence.start(self.now())
         self.dial_requested = True
         self.timing.mark("dial_requested", self.now())
