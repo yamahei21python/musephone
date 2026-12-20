@@ -36,9 +36,20 @@
 | `codec.py` | Opusコーデック（libopus ctypes + PCMモック、ライブラリ自動解決） |
 | `link_direct.py` | Tailscale直結TCP（プロキシCONNECT経由） |
 | `jobs.py` | 承認ガード付きジョブキュー（SQLite） |
-| `metrics.py` / `event_log.py` / `observability.py` | 計測サマリ、構造化ログ、観測 |
+| `metrics.py` / `event_log.py` / `observability.py` | 計測サマリ、構造化ログ、観測（通話終了理由 DisconnectCause・電波状態） |
+| `net_diag.py` | ネットワーク診断（`ss -ti` のTCP統計、秒次帯域、定期pingのRTT/loss） |
+| `echo_metrics.py` | エコー相関の時系列計算（ダウンサンプル、窓別相関、最大相関） |
 | `call.py` | ADB発信制御CLI（dry-run既定） |
 | `docs/decisions.md` | 決定事項・実測根拠の索引（コード読解前の参照用） |
+
+## 観測・ログ
+
+- VM側 `{prefix}-events.jsonl` に構造化イベントを残す（`telephony`、`call_end_snapshot`、`tcp_stats`、`ping_summary` 等）。
+- Pi側 `session-*-events.jsonl` に `telephony`、`call_end_snapshot` を残す。`pi_metrics` には `telephony`・`call_end_snapshots` が入る。
+- 計測サマリ（`{prefix}-summary.json` / `.md`）には `bandwidth_bps`、`ping`、`tcp_stats`、`tcp_stats_samples`、`echo_correlation`（`max_corr`・`lag_ms`・窓別 `windows`・`n_windows`）が入る。
+- 交換間隔: telephony 15秒、tcp_stats 10秒、ping 5秒、アプリ帯域 0.5秒 tick。
+- 肥大防止: `call_end_snapshots` 上限10件、`tcp_stats_samples` 上限60件。
+- 番号は末尾4桁のみ、Telecom dump の生文字列は保存しない（既存 sanitize 方針）。
 
 ## 安全ルール
 

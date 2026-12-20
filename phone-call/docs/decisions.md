@@ -235,3 +235,24 @@
 | 10 計測・観測 | metrics.py:1-452; observability.py:1-234; pi_bridge.py:645-798, 845-872, 1205-1217, 1264-1284, 1347-1356; test_call.py:339-436, 462-513, 1043-1102, 1110-1145; event_log.py:1-81; DESIGN.md:87-98 |
 | 11 旧経路 | relay.py:1-33, 50-131; link_direct.py:1-49; DESIGN.md:116-118 (旧経路コードは削除済み) |
 | 12 未検証・残課題 | DESIGN.md:58-85, 119-121; pi_bridge.py:202-208; relay.py:11, 32; audio_input.py:9-12, 73-77; mock_call.py:2-10; gemini_live.py:8-10 |
+
+## 14. 観測面の拡張 (2026-12-20)
+
+通話の「なぜ切れたか・どこが詰まったか」を後から切り分けるための観測追加。計測の土台は §10。
+
+- DisconnectCause: `observability.parse_telecom_end(text)` が `dumpsys telecom` から `{"states": [], "disconnect_causes": [], "call_duration": ..., "audio_route": ...}` を抽出。誰が/なぜ切ったのかを残すため。
+- 電波状態: `observability.parse_telephony_signal(text)` が `dumpsys telephony.registry` から `level` / `asu` / `dbm` / `network_type` / `call_state` を抽出。電波起因の途切れ切り分け。
+- `SystemSampler.telephony_snapshot()` (`_sampler_loop` から15秒毎) → elog イベント `telephony`、系列 `signal_level` / `signal_asu`。
+- `SystemSampler.call_end_snapshot(when)` → `dumpsys telecom` を parse し elog イベント `call_end_snapshot` (`when` = `call_idle` / `session_end`)。上限10件。
+- Pi-side `pi_metrics` キー追加: `telephony`、`call_end_snapshots`。
+- TCP詰まり: `net_diag.parse_ss_ti(text)` / `net_diag.run_ss_ti(host)` が `ss -tin` から `rtt_ms` / `rttvar_ms` / `cwnd` / `retrans` / `bytes_acked` / `bytes_received` / `unacked` を抽出。VM側TCP詰まりの切り分け。`ss` が無い環境は None。
+- 秒次帯域: `net_diag.ByteRateTracker` が累計バイトから送受信の bps を集計。128kbps上限への余裕確認。
+- RTT/loss: `net_diag.PingTracker` が既存 pong 機構を定期 ping (5秒毎) に拡張し、RTT分布 (`min`/`max`/`avg`/`p50`/`p95`) と loss (`sent`/`received`/`lost`/`loss_pct`) を集計。
+- Orchestrator (`test_call.py`): メインループで 0.5秒毎に帯域記録、5秒毎に `send_ping`、10秒毎に別スレッドで `run_ss_ti` → elog イベント `tcp_stats` (上限60件を summary へ)、終了時 elog `ping_summary`。
+- `report.build_summary` 追加キー: `bandwidth_bps`、`ping`、`tcp_stats`、`tcp_stats_samples`。
+- エコー時系列: `echo_metrics.downsample` / `best_correlation` / `windowed_echo_correlation`。`report.echo_correlation` の返り値が `{"max_corr", "lag_ms", "windows": [...], "n_windows"}` に拡張 (`max_corr`/`lag_ms` は従来と同一値、`windows` は10秒窓ごとの `{"t_s", "max_corr", "lag_ms"}`)。反響が出た局面の特定用。
+- サンプリング間隔: telephony 15秒、tcp_stats 10秒、ping 5秒、アプリ帯域 0.5秒 tick。
+- 上限・肥大防止: `call_end_snapshots` 10件、`tcp_stats_samples` 60件、エコー `windows` は上限あり (上限値はコード参照)。
+- 秘密・個人情報: 既存 sanitize 方針 (§10) に従う。番号は末尾4桁のみ、Telecom dump の生文字列は保存しない。
+- 未解決・注意: `dumpsys` 形式は端末依存。パーサは寛容 regex＋None 許容。`ss` が無い環境では `ss -ti` 系は None。
+- 出典: `observability.py` (`parse_telecom_end`, `parse_telephony_signal`, `SystemSampler.telephony_snapshot`, `SystemSampler.call_end_snapshot`)、`pi_bridge.py` (`pi_metrics`)、`net_diag.py` (`parse_ss_ti`, `run_ss_ti`, `ByteRateTracker`, `PingTracker`)、`test_call.py` (Orchestrator)、`report.py` (`build_summary`, `echo_correlation`)、`echo_metrics.py` (`downsample`, `best_correlation`, `windowed_echo_correlation`)。
