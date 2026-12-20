@@ -214,7 +214,8 @@ def _node_center(node):
     return (x1 + x2) // 2, (y1 + y2) // 2
 
 
-def parse_tap_target(xml, name="RaspberryPi"):
+def parse_tap_target(xml, name=None):
+    name = name or os.environ.get("MUSEPHONE_BT_DEVICE_NAME", "RaspberryPi")
     """uiautomator dump XMLから接続タップ座標を返す。純粋関数。
 
     一覧画面では対象デバイス名ノードの中心を返す (行右端の歯車
@@ -266,7 +267,8 @@ def go_home(sleep=time.sleep):
         return False
 
 
-def xperia_tap_connect(name="RaspberryPi", attempts=3, sleep=time.sleep):
+def xperia_tap_connect(name=None, attempts=3, sleep=time.sleep):
+    name = name or os.environ.get("MUSEPHONE_BT_DEVICE_NAME", "RaspberryPi")
     """XperiaのBluetooth設定画面でPi行をタップしXperia発で接続させる。
 
     Pi発の bluetoothctl connect / ConnectProfile は実測で常時

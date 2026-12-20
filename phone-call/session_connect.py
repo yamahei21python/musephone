@@ -18,9 +18,14 @@ def connect_to_pi(log, mark, host=PI_HOST, user=None):
     """
     if user is None:
         user = os.environ.get("MUSEPHONE_PI_USER", "pi-user")
+    ssh_cmd = ["ssh", "-o", "ConnectTimeout=20",
+         "-i", os.path.expanduser(
+             os.environ.get("MUSEPHONE_SSH_KEY", "~/.ssh/id_ed25519"))]
+    _proxy = os.environ.get("MUSEPHONE_SSH_PROXY")
+    if _proxy:
+        ssh_cmd += ["-o", f"ProxyCommand={_proxy} %h %p"]
     r = subprocess.run(
-        ["ssh", "-o", "ConnectTimeout=20",
-         "-i", os.path.expanduser("~/.ssh/id_ed25519"),
+        ssh_cmd + [
          # sshはpasswd側ホームのknown_hostsを見るため明示
          # (実行ユーザとHOMEがずれるとホストキー照合に失敗する)
          "-o", "UserKnownHostsFile="

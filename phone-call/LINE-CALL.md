@@ -80,7 +80,7 @@ adb exec-out screencap -p > /tmp/xperia-call.png
   - `arm_external` 時点の `ScoWatchdog.timeout_after` は 120秒（ADB UI操作を吸収）。
   - VM の external dial hook 成功後に `{"cmd": "external_dial_done"}` ctrl を送り、Pi は watchdog を `timeout_after=45.0` に再設定し `dial_at` を再スタート（SCOノード待ち45秒を dial 完了後から計測）。timing mark `external_dial_done`。
 - 無応答・終了検知:
-  - VM `Orchestrator` の `SilenceMonitor.no_answer_after` は external 時 150秒（通常 90秒のまま）。
+  - VM `Orchestrator` の `SilenceMonitor.no_answer_after` は external 時 180秒（発信UI完了後から計測、通常 90秒のまま）。
   - SCO ノードが一度出た後に消えたら、external では `gate_released` 前でも通話終了扱い（`external_call_ended_nodes_gone`）。応答前なら `failure_reason="external_ended_before_gate"`。
 
 ## 関連
@@ -128,6 +128,14 @@ LINE_FRIEND_NAME="本人名" ./line_call.sh hangup   # 終了してホームに�
 ### タイムアウト・終了検知（会話テスト時）
 
 - watchdog 2段階: `arm_external` 時点 120秒（ADB UI操作を吸収）→ `external_dial_done` 受信で 45秒に再設定し `dial_at` 再スタート（SCOノード待ち45秒を dial 完了後から計測）。
-- 無応答: external 時 `no_answer_after=150秒`（通常 90秒）。
+- 無応答: external 時 `no_answer_after=180秒`（発信UI完了後から計測、通常 90秒）。
 - SCO ノードが一度出た後に消えたら、external では `gate_released` 前でも通話終了扱い。応答前なら `failure_reason="external_ended_before_gate"`。
 - 未検証: LINE 音声が Bluetooth SCO に乗るか（Android の VoIP ルート次第）。乗らない場合は SCOノード未出現で watchdog timeout。実機確認待ち。
+
+## LINEゲート・発話検知 (2026-12-20 実測)
+
+- `InputProcessor(profile="line")`: ゲート閾値60維持、必要数6/12。
+  呼出メロディで誤解放せず、応答発話で解放する (電話用は8/12)。
+- external発話活動RMS閾値は60 (電話用800)。LINE発話RMS最大約300のため。
+- 無応答タイマーはUI発信完了後 (`external_dial_done`) から開始し上限180秒。
+  nudge60秒、無音切断120秒 (電話用は45/75秒)。

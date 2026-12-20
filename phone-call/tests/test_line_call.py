@@ -116,9 +116,9 @@ class TestExternalOrchestrator(unittest.TestCase):
             external_dial_hook=lambda log: None,
             save_prefix="tmp-line-call-test")
 
-    def test_silence_no_answer_after_external_150(self):
+    def test_silence_no_answer_after_external_180(self):
         o = self._orch(external=True)
-        self.assertEqual(o.silence.no_answer_after, 150.0)
+        self.assertEqual(o.silence.no_answer_after, 180.0)
         o2 = self._orch(external=False)
         self.assertEqual(o2.silence.no_answer_after, 90.0)
 

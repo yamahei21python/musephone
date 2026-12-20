@@ -214,10 +214,15 @@ class Orchestrator:
         self._had_sco = False
         self.save_prefix = save_prefix
         self.title = title
-        # external (LINE) は呼出音・着信前待ちが長いため応答前上限を150秒に
-        # 延長する (通常は既定90秒のまま)。
+        # LINE (external) は無料で、UI発信操作に約20秒かかるため、
+        # 無応答タイマーは発信完了後に開始し上限も長くする (下記)。
+        # 150秒案 (arm時点開始) と180秒案 (発信完了後開始) を比較し、
+        # 後者を採用: UI操作時間を応答待ちに含めず、回線混雑時の
+        # 遅延にも余裕を持たせる。SCO待ち自体はPi watchdogが別途制限。
         self.silence = SilenceMonitor(
-            no_answer_after=150.0 if external else 90.0)
+            nudge_after=60.0 if external else 45.0,
+            hangup_after=120.0 if external else 75.0,
+            no_answer_after=180.0 if external else 90.0)
         self.sco_silence = ScoSilenceMonitor(timeout=120.0 if external else 10.0)
         self.failure_reason = None
         self.prebuffer_ms = prebuffer_ms
@@ -254,7 +259,11 @@ class Orchestrator:
         self.greeting_fallback = GreetingFallbackMonitor()
         self._ai_buf = b""
         # 呼出音カット+ゲイン正規化 (2026-12-20、test-call4の認識崩れ対策)
-        self.input_proc = InputProcessor()
+        self.input_proc = InputProcessor(
+            profile="line" if external else "phone")
+        # LINE発話RMSは最大約300 (2026-12-20実測) で電話用の800では
+        # 発話活動として数えられず無音タイマーが誤発火する。
+        self.user_energy_rms_min = 60.0 if external else 800.0
         self.ai_batch = []
         self.user_frames = 0
         self.ai_frames = 0
@@ -476,7 +485,7 @@ class Orchestrator:
         if not n:
             return
         rms = frame_rms(pcm)
-        if rms > 800:
+        if rms >= getattr(self, "user_energy_rms_min", 800.0):
             self.silence.note_user_speech(self.now())
             self.greeting_fallback.note_user_speech(self.now())
 
@@ -1122,14 +1131,16 @@ class Orchestrator:
         self.log("live_setup_complete", f"{time.monotonic() - t:.2f}s")
         threading.Thread(target=self.live_recv_loop, args=(live,),
                          daemon=True).start()
-        self.silence.start(self.now())
+        if not self.external:
+            self.silence.start(self.now())
         self.dial_requested = True
         self.timing.mark("dial_requested", self.now())
         if self.external:
             self.send_ctrl({"cmd": "arm_external", "approved": True})
             self.log("arm_external_requested")
-            self.offhook_at = self.now()
-            self.sco_silence.start(self.now())
+            # offhook/無応答タイマーはUI発信完了後に開始する。
+            # arm時点で開始すると、発信操作約20秒+呼出で上限に
+            # 達し、応答済みでもhangup_no_answerになる (2026-12-20)。
             if self.external_dial_hook:
                 threading.Thread(target=self._external_dial,
                                  daemon=True).start()
@@ -1226,6 +1237,10 @@ class Orchestrator:
     def _external_dial(self):
         try:
             self.external_dial_hook(self.log)
+            self.offhook_at = self.now()
+            self.timing.mark("external_dial_done", self.offhook_at)
+            self.silence.start(self.offhook_at)
+            self.sco_silence.start(self.offhook_at)
             self.log("external_dial_done")
             # Pi側watchdogを45秒に再設定させる (best-effort)
             try:

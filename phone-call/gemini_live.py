@@ -336,6 +336,18 @@ class RealLiveClient:
 
     def _auth_header(self):
         import os
+        if os.environ.get("MUSEPHONE_GEMINI_SURROGATE"):
+            # ローカル運用適応: surrogate経路 (鍵はプロセス内に現れない)。
+            # dynamic_credentials は運用環境側モジュールで、repoには含めない。
+            import urllib.request
+            from dynamic_credentials import add_surrogate_to_request
+            req = urllib.request.Request(f"https://{LIVE_HOST}/")
+            add_surrogate_to_request(
+                req, "custom.gemini", allowed_hosts=[LIVE_HOST])
+            for k, v in req.headers.items():
+                if k.lower() == "x-goog-api-key":
+                    return v
+            raise RuntimeError("surrogate header not attached")
         key = os.environ.get("GEMINI_API_KEY")
         if not key:
             raise RuntimeError("GEMINI_API_KEY is not set")
@@ -711,6 +723,18 @@ class RealLiveClient:
 
     def _auth_header(self):
         import os
+        if os.environ.get("MUSEPHONE_GEMINI_SURROGATE"):
+            # ローカル運用適応: surrogate経路 (鍵はプロセス内に現れない)。
+            # dynamic_credentials は運用環境側モジュールで、repoには含めない。
+            import urllib.request
+            from dynamic_credentials import add_surrogate_to_request
+            req = urllib.request.Request(f"https://{LIVE_HOST}/")
+            add_surrogate_to_request(
+                req, "custom.gemini", allowed_hosts=[LIVE_HOST])
+            for k, v in req.headers.items():
+                if k.lower() == "x-goog-api-key":
+                    return v
+            raise RuntimeError("surrogate header not attached")
         key = os.environ.get("GEMINI_API_KEY")
         if not key:
             raise RuntimeError("GEMINI_API_KEY is not set")

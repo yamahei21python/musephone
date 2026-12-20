@@ -47,6 +47,12 @@ TONE_CONC_MIN = 0.45        # 実測呼出音0.45〜0.66、発話は概ね0.44�
 TONE_FREQ_BANDS = ((350, 450), (800, 950))
 GATE_SPEECH_FRAMES = 8      # 直近12フレーム中8フレーム発話で解放 (160ms)
 GATE_WINDOW = 12
+# LINE (external) 用: 2026-12-20 line-call-user.wav 実測。LINE呼出メロディは
+# RMS60以上の非トーンフレームが混じり、閾値45以下 or 必要数5以下では
+# 呼出中 (frame60) に誤解放した。一方で応答後の発話はRMS最大約300と
+# 小さく疎で、電話用8/12ではframe345まで解放が遅れた。閾値60を維持し
+# 必要数だけ6/12に緩めると、呼出中は解放せず発話frame276で解放する。
+LINE_GATE_SPEECH_FRAMES = 6
 # 閾値180化で、通常音量の呼出音のうちトーン判定を外れたフレーム
 # (クレスト/集中度の境界) が発話に数えられ誤解放した (test-call4
 # 実録音で0.92秒に解放)。呼出音区間はトーン判定フレームが密に
@@ -191,7 +197,13 @@ class InputProcessor:
     解放後は正規化したフレームをそのまま返す。
     """
 
-    def __init__(self):
+    def __init__(self, profile="phone"):
+        if profile not in ("phone", "line"):
+            raise ValueError(f"unknown profile: {profile}")
+        self.profile = profile
+        self.gate_speech_frames = (
+            LINE_GATE_SPEECH_FRAMES if profile == "line"
+            else GATE_SPEECH_FRAMES)
         self.gate_released = False
         self.ring = deque(maxlen=RING_FRAMES)  # (pcm, is_speech, rms)
         self.recent_speech = deque(maxlen=GATE_WINDOW)
@@ -213,7 +225,7 @@ class InputProcessor:
         self.ring.append((pcm, speech, rms))
         self.recent_speech.append(speech)
         self.recent_tone.append(tone)
-        if (sum(self.recent_speech) >= GATE_SPEECH_FRAMES
+        if (sum(self.recent_speech) >= self.gate_speech_frames
                 and sum(self.recent_tone) < GATE_TONE_MAX):
             return self._release()
         self.held_frames += 1

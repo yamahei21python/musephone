@@ -182,3 +182,24 @@ class TestInternalBoost(unittest.TestCase):
         out = b"".join(g.process(pcm[i:i + 640])
                        for i in range(0, len(pcm), 640))
         self.assertLess(frame_rms(_samples(out)), 200)
+
+class TestLineGateProfile(unittest.TestCase):
+    """LINE向けゲート (2026-12-20 line-call実測)。"""
+
+    def test_line_recording_releases_at_speech_not_ringtone(self):
+        path = os.path.join(HERE, "line-call-user.wav")
+        if not os.path.exists(path):
+            self.skipTest("recorded fixture not included")
+        with wave.open(path) as w:
+            pcm = w.readframes(w.getnframes())
+        for profile, lo, hi in (("line", 200, 290), ("phone", 330, 360)):
+            p = InputProcessor(profile=profile)
+            released = None
+            for i in range(0, len(pcm) - 639, 640):
+                p.process(pcm[i:i + 640])
+                if p.gate_released:
+                    released = i // 640
+                    break
+            self.assertIsNotNone(released, profile)
+            self.assertGreater(released, lo, profile)  # 呼出中は解放しない
+            self.assertLess(released, hi, profile)

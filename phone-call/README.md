@@ -99,3 +99,30 @@
 cd phone-call
 python3 -m unittest discover -s tests
 ```
+
+## 運用 (GH正本・クローン方式)
+
+GitHub `feature/phone-call` を正本とし、VM/Piともクローンから取得して使う。
+ローカルで直接コードを育てない。修正はGHへpushしてから各機で取得する。
+
+1. GHを更新する (修正をcommit/push。秘密・個人情報・録音・ログは入れない)。
+2. VM/Piでクローンまたは `git pull` する。
+   ```sh
+   git clone -b feature/phone-call <repo-url>
+   cd musephone/phone-call
+   ```
+3. 設定する: `musephone.env.example` を `musephone.env` (git管理外) に
+   コピーして実値を入れ、`source musephone.env` する。
+   秘密 (APIキー/token) は書かず、環境変数か権限600ファイルで渡す。
+4. テストとdry-runで確認する。
+   ```sh
+   python3 -m unittest discover -s tests
+   ```
+   dry-runは発信なしでprecheck/BT再接続まで確認する経路を使う。
+5. 発信は承認必須。店舗発信はジョブ承認、LINE発信は `--approved` と
+   `LINE_FRIEND_NAME` の両方が無いと発信しない。再発信は勝手にしない。
+
+LINE無応答上限は external 時180秒 (発信UI完了後から計測) を採用した。
+150秒案はarm時点開始でUI操作約20秒を含むため、応答済みでも
+`hangup_no_answer` になる実測があった。LINEは無料であり、
+SCO待ちはPi watchdog (120秒→dial完了後45秒) が別途制限する。
