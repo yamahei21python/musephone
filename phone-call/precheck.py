@@ -3,7 +3,9 @@
 pi_bridge.Bridge.on_ctrl の cmd=="precheck" から呼ばれる。
 テストが pi_bridge.call_state / pi_bridge.go_home を patch するため、
 依存関数はすべて呼び出し時に pi_bridge 側から注入する。
+BTリセット自体は bt_control.BtControl (再利用モジュール) 経由で実行する。
 """
+from bt_control import BtControl
 
 
 def run_precheck(bridge, deps):
@@ -38,11 +40,13 @@ def run_precheck(bridge, deps):
     reset = {"residual_before": has_sco_nodes(sink, source),
              "action": "none", "ok": state == 0}
     if state == 0:
-        reset = resetter_cls(
-            connected_mac, bt_disconnect,
-            set_discoverable_pairable, xperia_tap_connect,
-            bt_connected, bluez_nodes, card_profile,
-            recover_controller).reset(card_id, sink, source)
+        reset = BtControl(
+            get_mac=connected_mac, disconnect=bt_disconnect,
+            set_discoverable=set_discoverable_pairable,
+            tap_connect=xperia_tap_connect, is_connected=bt_connected,
+            get_nodes=bluez_nodes, get_profile=card_profile,
+            recover=recover_controller,
+            resetter_cls=resetter_cls).reset(card_id, sink, source)
         log("precheck bt_reset:", reset)
         bridge.elog.emit("bt_reset", reset)
         sink, source, seen, card_id = bluez_nodes()

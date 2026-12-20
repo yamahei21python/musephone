@@ -40,11 +40,44 @@
 | `net_diag.py` | ネットワーク診断（`ss -ti` のTCP統計、秒次帯域、定期pingのRTT/loss） |
 | `echo_metrics.py` | エコー相関の時系列計算（ダウンサンプル、窓別相関、最大相関） |
 | `call.py` | ADB発信制御CLI（dry-run既定） |
+| `bt.py` | BlueZ/Xperia ADB低レベル操作、BtResetter、btmon記録 |
+| `bt_control.py` | BT接続/切断/状態確認/リセットの高レベル操作 + CLI（再利用モジュール） |
+| `android.py` | call_state、通話中音量キーの低レベル操作（dumpsysパース・計画） |
+| `volume_control.py` | SCO音量の取得/設定の高レベル操作 + CLI（再利用モジュール） |
+| `precheck.py` | 発信前precheck（BTリセットは `bt_control` 経由） |
 | `line_call.py` | LINE通話テストの入口（`--approved` と `LINE_FRIEND_NAME` 必須、external 発信フック） |
 | `line_dial_pi.py` | Pi側LINE発信のADB UI操作（名前一致・プロフィール/通話画面検証） |
 | `line_call.sh` | LINE発信/終了のシェル一括操作（`LINE_FRIEND_NAME` 必須、hangup は force-stop） |
 | `LINE-CALL.md` | LINE音声通話の発信手順・安全ガード・未検証点 |
 | `docs/decisions.md` | 決定事項・実測根拠の索引（コード読解前の参照用） |
+
+## BT・音量の手動操作（スクリプト化済み）
+
+毎回手順を考え直さず、Pi上でCLIから実行する。状態を変える操作は
+`--yes` 必須、`--dry-run` は計画表示のみで状態を変えない。
+
+```sh
+cd phone-call
+# Bluetooth: 状態確認 / 接続 (Xperia発タップ) / 切断 / 完全リセット
+python3 bt_control.py status [--json]
+python3 bt_control.py connect --yes [--name NAME]   # NAME既定は MUSEPHONE_BT_DEVICE_NAME
+python3 bt_control.py disconnect --yes
+python3 bt_control.py reset --yes                   # precheckと同じ切断→再接続
+
+# SCO音量: 取得 / 目標値へ設定 (既定6) / 上下
+python3 volume_control.py get [--json]
+python3 volume_control.py set --target 6 --yes      # 通話中のみ実行される
+python3 volume_control.py up --presses 1 --yes
+python3 volume_control.py down --presses 1 --yes
+```
+
+- 音量キーは通話中 (`call_state=2`) だけ `STREAM_BLUETOOTH_SCO` を
+  1回1段動かす。通話外では MUSIC 音量が変わるだけなのでCLIは既定で
+  中止する (`--force` で意図的に送る場合のみ例外)。
+- 目標値6の根拠は `android.py` のコメント (反響対策、2026-12-20実測)。
+- モジュールとしても使える: `bt_control.BtControl` /
+  `volume_control.ScoVolumeControl` (依存関数注入可能、モックテスト済み)。
+  precheck のBTリセットと pi_bridge の通話中音量制御はこの経由。
 
 ## 観測・ログ
 

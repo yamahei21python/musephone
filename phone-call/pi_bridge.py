@@ -17,7 +17,9 @@ TYPE_CTRL=10 (JSON)。発信は VM からの ctrl dial を受けたとき1回だ
 
 責務分割 (挙動不変リファクタ):
 - bt.py: BlueZ/Xperia ADB操作・BtResetter/ScoWatchdog・btmon記録
+- bt_control.py: BT接続/切断/状態確認/リセットの高レベル操作 + CLI
 - android.py: call_state と通話中音量制御 (音量キー計画)
+- volume_control.py: SCO音量の取得/設定の高レベル操作 + CLI
 - precheck.py: 発信前precheck手順 (BT再接続・プロファイル寄せ・result)
 - pi_bridge.py: セッション配線役 (Link/Bridge/録音再生ループ/main)
 """
@@ -41,6 +43,8 @@ from event_log import EventLog, sanitize
 from metrics import JitterEstimator, TimingTracker
 from observability import SystemSampler
 import bt
+import bt_control  # noqa: F401 (BT高レベル操作、precheck経由で使用)
+import volume_control as _volume_control
 import android as _android
 import precheck as _precheck
 from bt import (  # noqa: F401 (再エクスポート)
@@ -609,13 +613,16 @@ class Bridge:
             result = {"sink": sink,
                       "target_index": SCO_VOLUME_TARGET_INDEX}
             try:
-                result["before"] = android_audio_volumes()
-                plan = volume_key_plan(result["before"])
-                result["plan"] = plan
-                result["presses"] = sum(n for _k, n in plan)
-                result["keyevent_rcs"] = send_volume_keys(plan)
-                time.sleep(0.5)  # AudioService反映待ち
-                result["after_keyevent"] = android_audio_volumes()
+                # 高レベル操作は volume_control モジュールに集約
+                # (取得→計画→キー送信→反映待ち→再取得)。
+                # 依存関数はモジュール属性経由で解決し、テストの
+                # patch が効くようにする。
+                ctl = _volume_control.ScoVolumeControl(
+                    get_volumes=android_audio_volumes,
+                    send_keys=send_volume_keys)
+                result.update(ctl.set_target(
+                    target=SCO_VOLUME_TARGET_INDEX))
+                result["sink"] = sink
             except Exception as e:
                 result["error"] = f"{type(e).__name__}: {e}"
                 self._err("volume_control_error", e)
