@@ -256,3 +256,29 @@
 - 秘密・個人情報: 既存 sanitize 方針 (§10) に従う。番号は末尾4桁のみ、Telecom dump の生文字列は保存しない。
 - 未解決・注意: `dumpsys` 形式は端末依存。パーサは寛容 regex＋None 許容。`ss` が無い環境では `ss -ti` 系は None。
 - 出典: `observability.py` (`parse_telecom_end`, `parse_telephony_signal`, `SystemSampler.telephony_snapshot`, `SystemSampler.call_end_snapshot`)、`pi_bridge.py` (`pi_metrics`)、`net_diag.py` (`parse_ss_ti`, `run_ss_ti`, `ByteRateTracker`, `PingTracker`)、`test_call.py` (Orchestrator)、`report.py` (`build_summary`, `echo_correlation`)、`echo_metrics.py` (`downsample`, `best_correlation`, `windowed_echo_correlation`)。
+
+## 15. Live切断・再接続の対策 (2026-12-20)
+
+「Liveが繰り返し切れる」「切れた瞬間に音が途切れる」への対策。前者は再発原因、後者は再接続中に再生バッファが無い構造。
+
+- 入力枯渇対策 (最有力原因):
+  - VM: `Orchestrator._live_keepalive` — 0.05秒ループ、gate解放後かつ `live` ありで、最終Live音声送信から0.10秒超えたら `dither_frame(FRAME_SAMPLES)` を送る。`_last_live_audio_at` は Pi音声送信・flush・keepalive で更新。
+  - Pi: `Bridge._rec_loop` の EOF で `_on_recorder_eof(proc)` — `recorder_eof` を elog と ctrl で通知し、`start_recorder` を最大3回 (0.3秒 backoff) 試行。`stop` / proc置換済み / `rec_source is None` は対象外。成功で `recorder_restarted`。
+- `_on_live_disconnect` の競合: `Orchestrator._live_lock` (クラス既定 Lock) 内でガード判定と `live_reconnecting=True` を先立てし1本に直列化。`live_reconnecting` は再接続成功処理 (flush・継続指示) の後、新 recv スレッド起動前に下ろす (起動直後のエラーで再接続不能にならないため)。
+- 受信ループのクライアント固定: `live_recv_loop(client=None)` は `self.live is client` の間だけ回し、別セッションに差し替わった古いループは何もしない。
+- SSLソケットの同時送受信防止: `RealLiveClient._io_lock` (RLock。`_recv_frame` の ping→pong 再入のため) で送信と受信スライスを直列化。`_try_take_frame` は `_buf` を全フレーム到着まで消費しない peek→commit 方式で、タイムアウト後もフレーム境界を失わない。`recv_json` は 0.05秒スライスでロックを解放しつつ deadline まで待つ。
+- 再接続時の再生の乱れ防止:
+  - 再接続中バッファ上限 `RECONNECT_BUFFER_MAX_FRAMES=50` (最新1秒を保持)。
+  - flush は 20ms ペース送信 (burst を作らない)。
+  - 再接続成功直後に `narration_filter` を再生成、`_ai_buf`/`ai_batch` クリア、`echo_mute.ai_playout_end=None` (死んだセッションの状態を持ち越さない)。
+- goAway 先回り再接続: `live_recv_loop` が `goAway` を受けたら `_on_goaway` → `_goaway_reconnect`。旧セッションを維持したまま新セッションを確立し、`_live_lock` 内で `self.live is old` を確認して原子的に差し替え、その後で旧を close。状態リセット・flush・`send_client_turn` はしない (継続性優先)。通常の切断経路が先に割り込んだ場合は `self.live is not old` で先回り側が撤退する。
+- コンテキスト窓: `build_setup_message(..., context_compression=True)` で `contextWindowCompression={"slidingWindow": {}}` を setup に付与。
+- 切り分け計装:
+  - `client_turn` イベント (`reason`: reconnect_resume / reconnect_handoff / fallback_greeting / silence_nudge、`len` のみ、本文なし)
+  - `live_audio_age` イベント (約1秒毎、`age_s` / `live` / `gate_released`)、最大値 `live_audio_age_max` → summary キー `live_audio_age_max_s`
+  - `_on_live_disconnect` の record に `live_audio_age_s` / `pi_play_underruns` を追加
+  - Pi からの ctrl `recorder_eof` を VM 側 `on_ctrl` がログ
+- 切り分け手順 (`*-events.jsonl` の `live_disconnected`):
+  - `close_info.kind == ws_close_frame`: `code` 1007 → プロトコル違反 (clientContent 混在 / setup不正)、1011 → サーバ内部、1000/1001 → 正常終了系。
+  - `tcp_closed_without_close_frame`: 直前の `goaway` 有無、`connected_s` が 60/120/300 付近 → サーバ時間上限、`live_audio_age_s` 大 or 直前 `audio_stats` の `user_frames` 増分0 → 入力枯渇。
+- 未確認: 上記は自動テスト (単体) で検証済みで、実回線の店員役テストでは未確認。実通話で `live_disconnected` / `live_goaway_reconnected` / `recorder_eof` / `live_audio_age` を確認する。
