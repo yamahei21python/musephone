@@ -67,6 +67,7 @@ def build_summary(orch):
                  if getattr(orch, "ping_stats", None) else None),
         "tcp_stats": getattr(orch, "tcp_stats", None),
         "tcp_stats_samples": getattr(orch, "tcp_stats_samples", []),
+        "live_audio_age_max_s": getattr(orch, "live_audio_age_max", None),
     })
 
 
