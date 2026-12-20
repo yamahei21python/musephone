@@ -3,7 +3,7 @@ import os
 import sys
 import unittest
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import helpers  # noqa: F401
 import store_call
 from jobs import JobQueue
 from pi_bridge import BtResetter, audio_action, has_sco_nodes

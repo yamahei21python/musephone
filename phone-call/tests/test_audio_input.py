@@ -5,34 +5,12 @@ import sys
 import unittest
 import wave
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import helpers  # noqa: F401
+from helpers import speech_like_pcm, tone_pcm
 from audio_input import (GainNormalizer, InputProcessor, frame_rms,
                          is_speech_frame, is_tone_frame, _samples)
 
 HERE = os.path.join(os.path.dirname(__file__), "..")
-
-
-def tone_pcm(freq=400, amp=9000, frames=1):
-    out = []
-    for f in range(frames):
-        for i in range(320):
-            t = (f * 320 + i) / 16000
-            out.append(int(amp * math.sin(2 * math.pi * freq * t)))
-    return struct.pack(f"<{len(out)}h", *out)
-
-
-def speech_like_pcm(amp=3000, frames=1):
-    # 基本周波数150Hz+倍音の合成 (発話様、集中度は低め)
-    out = []
-    for f in range(frames):
-        for i in range(320):
-            t = (f * 320 + i) / 16000
-            v = (math.sin(2 * math.pi * 150 * t)
-                 + 0.6 * math.sin(2 * math.pi * 450 * t)
-                 + 0.4 * math.sin(2 * math.pi * 900 * t)
-                 + 0.3 * math.sin(2 * math.pi * 1200 * t))
-            out.append(int(amp * v / 2.3))
-    return struct.pack(f"<{len(out)}h", *out)
 
 
 class TestToneDetection(unittest.TestCase):
