@@ -10,6 +10,7 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import relay
+import codec
 import jobs
 import gemini_live
 import call as callmod
@@ -30,6 +31,7 @@ def rms(pcm):
     return math.sqrt(sum(x * x for x in s) / n)
 
 
+@unittest.skipUnless(codec.opus_available(), "libopus が見つからない")
 class TestOpusCodec(unittest.TestCase):
     def test_roundtrip_and_bitrate(self):
         codec = relay.OpusCodec()

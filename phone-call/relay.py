@@ -45,80 +45,9 @@ def unpack_frame(data):
     return ftype, seq, ts, data[HEADER.size:]
 
 
-class OpusCodec:
-    """libopus を ctypes で直接呼ぶ。VM/Pi 双方に libopus.so.0 があれば動く。"""
-
-    def __init__(self, bitrate=BITRATE):
-        self.lib = ctypes.CDLL("libopus.so.0")
-        lib = self.lib
-        lib.opus_encoder_create.restype = ctypes.c_void_p
-        lib.opus_decoder_create.restype = ctypes.c_void_p
-        err = ctypes.c_int(0)
-        # OPUS_APPLICATION_VOIP = 2048, channels=1
-        self.enc = lib.opus_encoder_create(SAMPLE_RATE, 1, 2048, ctypes.byref(err))
-        if err.value != 0 or not self.enc:
-            raise RuntimeError(f"opus_encoder_create failed: {err.value}")
-        self.dec = lib.opus_decoder_create(SAMPLE_RATE, 1, ctypes.byref(err))
-        if err.value != 0 or not self.dec:
-            raise RuntimeError(f"opus_decoder_create failed: {err.value}")
-        # OPUS_SET_BITRATE = 4002
-        lib.opus_encoder_ctl(ctypes.c_void_p(self.enc), 4002, bitrate)
-        # OPUS_SET_INBAND_FEC = 4012, OPUS_SET_PACKET_LOSS_PERC = 4014
-        lib.opus_encoder_ctl(ctypes.c_void_p(self.enc), 4012, 1)
-        lib.opus_encoder_ctl(ctypes.c_void_p(self.enc), 4014, 10)
-
-    def encode(self, pcm: bytes) -> bytes:
-        """PCM s16le 20ms (640byte) -> Opusフレーム"""
-        assert len(pcm) == FRAME_SAMPLES * 2, len(pcm)
-        out = ctypes.create_string_buffer(4000)
-        n = self.lib.opus_encode(ctypes.c_void_p(self.enc),
-                                 ctypes.c_char_p(pcm), FRAME_SAMPLES,
-                                 out, 4000)
-        if n < 0:
-            raise RuntimeError(f"opus_encode failed: {n}")
-        return out.raw[:n]
-
-    def decode(self, payload):
-        """Opusフレーム -> PCM s16le 20ms。payload=None は PLC 補完。"""
-        out = ctypes.create_string_buffer(FRAME_SAMPLES * 2)
-        if payload is None:
-            n = self.lib.opus_decode(ctypes.c_void_p(self.dec), None, 0,
-                                     ctypes.cast(out, ctypes.POINTER(ctypes.c_int16)),
-                                     FRAME_SAMPLES, 0)
-        else:
-            n = self.lib.opus_decode(ctypes.c_void_p(self.dec),
-                                     ctypes.c_char_p(payload), len(payload),
-                                     ctypes.cast(out, ctypes.POINTER(ctypes.c_int16)),
-                                     FRAME_SAMPLES, 0)
-        if n < 0:
-            raise RuntimeError(f"opus_decode failed: {n}")
-        return out.raw[:n * 2]
-
-    def close(self):
-        self.lib.opus_encoder_destroy(ctypes.c_void_p(self.enc))
-        self.lib.opus_decoder_destroy(ctypes.c_void_p(self.dec))
-
-
-class PcmMockCodec:
-    """libopus が無い環境用。PCMをそのまま運ぶ (帯域超過するので本番不可)。"""
-
-    def encode(self, pcm):
-        return pcm
-
-    def decode(self, payload):
-        if payload is None:
-            return b"\x00" * FRAME_SAMPLES * 2
-        return payload
-
-    def close(self):
-        pass
-
-
-def make_codec():
-    try:
-        return OpusCodec()
-    except OSError:
-        return PcmMockCodec()
+# コーデックは codec.py へ移設 (macOS/Linux 両対応の libopus 解決込み)。
+# 既存の import 互換のため再エクスポートする。
+from codec import OpusCodec, PcmMockCodec, make_codec
 
 
 class JitterBuffer:
