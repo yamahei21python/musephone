@@ -49,6 +49,8 @@ def best_correlation(user, ai, base_index, lag_ms_range=(-500, 2000, 50),
     base_index は user 側での ai 先頭位置 (サンプル)。各遅延で
     user[base+lag : base+lag+len(ai)] と ai の正規化相関を計算し、
     (best_corr, best_lag_ms) を返す。有効な遅延なしは (0.0, None)。
+    負の遅延で start < 0 になる場合は評価不可として明示的に skip する
+    (Python の負 slice で無関係な領域を比較しない)。
     区間エネルギーは累積和で求め、内積は C 実装で高速化する。
     """
     lo, hi, step = lag_ms_range
@@ -59,13 +61,17 @@ def best_correlation(user, ai, base_index, lag_ms_range=(-500, 2000, 50),
     pre = _user_sq_prefix if _user_sq_prefix is not None \
         else _sq_prefix(user)
     best, best_lag = 0.0, None
+    n_user = len(user)
+    min_len = n_ai // 2
     for lag_ms in range(lo, hi + 1, step):
         start = base_index + int(lag_ms / 1000 * RATE)
-        s_idx, e_idx, _ = slice(start, start + n_ai).indices(len(user))
-        seg = user[s_idx:e_idx]
-        if len(seg) < n_ai // 2:
+        if start < 0 or start >= n_user:
             continue
-        energy = pre[e_idx] - pre[s_idx]
+        e_idx = min(start + n_ai, n_user)
+        seg = user[slice(start, e_idx)]
+        if len(seg) < min_len or not seg:
+            continue
+        energy = pre[e_idx] - pre[start]
         if energy <= 0:
             continue
         den = math.sqrt(energy) * ai_energy

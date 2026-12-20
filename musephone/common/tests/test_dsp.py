@@ -1,6 +1,8 @@
 """dsp 純関数群のテスト (stdlib のみ、決定的入力)。"""
 import math
 import struct
+import sys
+import threading
 import unittest
 
 from musephone.common import dsp
@@ -96,6 +98,11 @@ class IsToneFrameTest(unittest.TestCase):
         samples = _tone(400, 41)
         self.assertTrue(dsp.is_tone_frame(samples, 40))
         self.assertFalse(dsp.is_tone_frame(samples, 39))
+
+    def test_empty_samples_false(self):
+        self.assertFalse(dsp.is_tone_frame([], 1000))
+        self.assertFalse(dsp.is_tone_frame((), 1000))
+        self.assertFalse(dsp.is_tone_frame([], 0))
 
 
 class ResampleTest(unittest.TestCase):
@@ -203,6 +210,38 @@ class DitherFrameTest(unittest.TestCase):
             dsp._DITHER_STATE[0] = self._saved
         self.assertEqual(frame, b"")
         self.assertEqual(state_after, 12345)
+
+
+class DitherFrameConcurrencyTest(unittest.TestCase):
+    def test_concurrent_calls_keep_sequential_sequence(self):
+        saved_state = dsp._DITHER_STATE[0]
+        saved_interval = sys.getswitchinterval()
+        try:
+            dsp._DITHER_STATE[0] = 0x2545F491
+            expected = [dsp.dither_frame(32) for _ in range(80)]
+            dsp._DITHER_STATE[0] = 0x2545F491
+            sys.setswitchinterval(1e-6)
+            results = [[] for _ in range(4)]
+            barrier = threading.Barrier(5)
+
+            def worker(idx):
+                barrier.wait()
+                for _ in range(20):
+                    results[idx].append(dsp.dither_frame(32))
+
+            threads = [threading.Thread(target=worker, args=(i,))
+                       for i in range(4)]
+            for t in threads:
+                t.start()
+            barrier.wait()
+            for t in threads:
+                t.join(5)
+            combined = [f for r in results for f in r]
+            self.assertEqual(len(combined), 80)
+            self.assertEqual(sorted(combined), sorted(expected))
+        finally:
+            dsp._DITHER_STATE[0] = saved_state
+            sys.setswitchinterval(saved_interval)
 
 
 if __name__ == "__main__":

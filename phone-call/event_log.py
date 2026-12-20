@@ -13,22 +13,42 @@ import re
 import threading
 import time
 
-_SECRET_KEYS = ("token", "auth", "key", "secret", "password", "credential")
-_PHONE_RE = re.compile(r"\b0\d{9,10}\b")
+_SECRET_KEYS = ("token", "auth", "key", "secret", "password", "passwd",
+                "pwd", "credential", "cookie", "session")
+# 国内10〜11桁 (0始まり) と国際表記 (+81)。区切り文字を許容する
+_PHONE_RE = re.compile(
+    r"(?<![\d+])(?:"
+    r"\(?\+?81(?:[\s\-().]*\d){9,10}"
+    r"|\(?0(?:[\s\-().]*\d){9,10}"
+    r")(?!\d)")
 # sessionResumptionUpdateのnewHandle等、UUID形式の再開トークンを残さない
 _UUID_RE = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
                       r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
 
 
+def _norm_key(key):
+    return re.sub(r"[^a-z0-9]", "", str(key).lower())
+
+
+def _is_secret_key(key):
+    nk = _norm_key(key)
+    return any(s in nk for s in _SECRET_KEYS)
+
+
+def _mask_phone(m):
+    digits = re.sub(r"\D", "", m.group())
+    return "***" + digits[-4:]
+
+
 def sanitize(obj):
     if isinstance(obj, dict):
         return {k: sanitize(v) for k, v in obj.items()
-                if not any(s in k.lower() for s in _SECRET_KEYS)}
+                if not _is_secret_key(k)}
     if isinstance(obj, (list, tuple)):
         return [sanitize(v) for v in obj]
     if isinstance(obj, str):
         obj = _UUID_RE.sub(lambda m: "***" + m.group()[-4:], obj)
-        return _PHONE_RE.sub(lambda m: "***" + m.group()[-4:], obj)
+        return _PHONE_RE.sub(_mask_phone, obj)
     if isinstance(obj, (int, float, bool)) or obj is None:
         return obj
     return sanitize(str(obj))

@@ -23,6 +23,7 @@
 import argparse
 import json
 import os
+import re
 import sys
 import time
 
@@ -30,9 +31,15 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bt
 
 
+MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
+
+
 def mask_mac(mac):
-    """MACアドレスを末尾2オクテットだけ残してマスクする (純粋関数)。"""
-    if not mac or ":" not in mac:
+    """MACアドレスを末尾2オクテットだけ残してマスクする (純粋関数)。
+
+    短い/不正な形式は None (全露出させない)。
+    """
+    if not isinstance(mac, str) or not MAC_RE.match(mac):
         return None
     parts = mac.split(":")
     return ":".join(["XX"] * (len(parts) - 2) + parts[-2:])

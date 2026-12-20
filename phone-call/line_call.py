@@ -34,13 +34,22 @@ def _ssh_cmd():
     return ssh_base(timeout=25, strict=True, batch=True, use_proxy=True)
 
 
+def _quote_remote_path(path):
+    """リモートシェル用にパスを引用する (先頭~/は展開のため保持)。"""
+    if path.startswith("~/"):
+        return "~/" + shlex.quote(path[2:])
+    return shlex.quote(path)
+
+
 def line_dial(log):
     name = os.environ.get("LINE_FRIEND_NAME", "")
     if not name:
         raise RuntimeError("LINE_FRIEND_NAME 未設定")
+    remote_script = _quote_remote_path(
+        _remote_dir().rstrip("/") + "/line_dial_pi.py")
     remote = (
         f"LINE_FRIEND_NAME={shlex.quote(name)} "
-        f"python3 {_remote_dir()}/line_dial_pi.py")
+        f"python3 {remote_script}")
     r = subprocess.run(
         _ssh_cmd() + [remote],
         capture_output=True, text=True, timeout=SSH_TIMEOUT)

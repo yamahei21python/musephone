@@ -46,6 +46,12 @@ class TestMaskMac(unittest.TestCase):
         self.assertIsNone(mask_mac(None))
         self.assertIsNone(mask_mac("not-a-mac"))
 
+    def test_short_or_invalid_mac_not_exposed(self):
+        for bad in ("AA:BB", "AA:BB:CC", "AA:BB:CC:DD",
+                    "AA:BB:CC:DD:EE", "GG:BB:CC:DD:EE:FF",
+                    "AA:BB:CC:DD:EE:FF:00", "AA:BB:CC:DD:EE:FF:"):
+            self.assertIsNone(mask_mac(bad), bad)
+
 
 class TestBtControl(unittest.TestCase):
     def test_status_read_only(self):
@@ -209,6 +215,23 @@ class TestVolumeCli(unittest.TestCase):
                                  control=ctl, get_call_state=lambda: 2)
         self.assertEqual(rc, 0)
         send.assert_called_once()
+
+    def test_target_out_of_range_rejected(self):
+        ctl, send = self.make_ctl()
+        for target in ("-1", "16"):
+            rc = volume_control.main(
+                ["set", "--target", target, "--yes"],
+                control=ctl, get_call_state=lambda: 2)
+            self.assertEqual(rc, 2, target)
+        send.assert_not_called()
+
+    def test_negative_presses_rejected(self):
+        ctl, send = self.make_ctl()
+        rc = volume_control.main(
+            ["up", "--presses", "-1", "--yes"],
+            control=ctl, get_call_state=lambda: 2)
+        self.assertEqual(rc, 2)
+        send.assert_not_called()
 
 
 if __name__ == "__main__":

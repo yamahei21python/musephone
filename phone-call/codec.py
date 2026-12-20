@@ -86,16 +86,25 @@ class OpusCodec:
         lib.opus_encoder_create.restype = ctypes.c_void_p
         lib.opus_decoder_create.restype = ctypes.c_void_p
         err = ctypes.c_int(0)
+        self.enc = None
+        self.dec = None
         # OPUS_APPLICATION_VOIP, channels=1
-        self.enc = lib.opus_encoder_create(SAMPLE_RATE, OPUS_CHANNELS_MONO,
-                                           OPUS_APPLICATION_VOIP,
-                                           ctypes.byref(err))
-        if err.value != OPUS_OK or not self.enc:
+        enc = lib.opus_encoder_create(SAMPLE_RATE, OPUS_CHANNELS_MONO,
+                                      OPUS_APPLICATION_VOIP,
+                                      ctypes.byref(err))
+        if err.value != OPUS_OK or not enc:
             raise RuntimeError(f"opus_encoder_create failed: {err.value}")
-        self.dec = lib.opus_decoder_create(SAMPLE_RATE, OPUS_CHANNELS_MONO,
-                                           ctypes.byref(err))
-        if err.value != OPUS_OK or not self.dec:
+        self.enc = enc
+        dec = lib.opus_decoder_create(SAMPLE_RATE, OPUS_CHANNELS_MONO,
+                                      ctypes.byref(err))
+        if err.value != OPUS_OK or not dec:
+            # decoder失敗時はencoderを破棄してから失敗する
+            try:
+                lib.opus_encoder_destroy(ctypes.c_void_p(self.enc))
+            finally:
+                self.enc = None
             raise RuntimeError(f"opus_decoder_create failed: {err.value}")
+        self.dec = dec
         lib.opus_encoder_ctl(ctypes.c_void_p(self.enc), OPUS_SET_BITRATE, bitrate)
         lib.opus_encoder_ctl(ctypes.c_void_p(self.enc), OPUS_SET_INBAND_FEC,
                              OPUS_FEC_ENABLE)
@@ -130,8 +139,14 @@ class OpusCodec:
         return out.raw[:n * 2]
 
     def close(self):
-        self.lib.opus_encoder_destroy(ctypes.c_void_p(self.enc))
-        self.lib.opus_decoder_destroy(ctypes.c_void_p(self.dec))
+        """encoder/decoderを破棄する (冪等: 2回目以降はno-op)。"""
+        enc, dec = self.enc, self.dec
+        self.enc = None
+        self.dec = None
+        if enc is not None:
+            self.lib.opus_encoder_destroy(ctypes.c_void_p(enc))
+        if dec is not None:
+            self.lib.opus_decoder_destroy(ctypes.c_void_p(dec))
 
 
 class PcmMockCodec:

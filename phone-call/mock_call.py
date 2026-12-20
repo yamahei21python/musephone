@@ -129,21 +129,40 @@ class Receiver(threading.Thread):
                 self.events.append((t, "turn_complete", ""))
 
 
-def send_realtime(client, pcm16k: bytes, chunk_ms=100):
-    """実時間ペースで音声を送り、発話終了時刻 (monotonic) を返す。"""
+def send_realtime(client, pcm16k: bytes, chunk_ms=100, stop_event=None):
+    """実時間ペースで音声を送り、発話終了時刻 (monotonic) を返す。
+
+    stop_event が set されたら次のチャンク前に打ち切る。
+    """
     step = 16000 * 2 * chunk_ms // 1000
     start = time.monotonic()
     for i in range(0, len(pcm16k), step):
+        if stop_event is not None and stop_event.is_set():
+            break
         client.send_audio(pcm16k[i:i + step])
         target = start + (i + step) / (16000 * 2)
         delay = target - time.monotonic()
         if delay > 0:
-            time.sleep(delay)
+            if stop_event is None:
+                time.sleep(delay)
+            else:
+                stop_event.wait(delay)
     return time.monotonic()
 
 
-def send_silence(client, seconds: float):
-    send_realtime(client, b"\x00\x00" * int(16000 * seconds))
+def send_silence(client, seconds: float, stop_event=None):
+    send_realtime(client, b"\x00\x00" * int(16000 * seconds),
+                  stop_event=stop_event)
+
+
+def start_silence_sender(client, seconds: float):
+    """停止可能な無音送信スレッドを開始し (thread, stop_event) を返す。"""
+    stop_event = threading.Event()
+    thread = threading.Thread(
+        target=send_silence, args=(client, seconds),
+        kwargs={"stop_event": stop_event}, daemon=True)
+    thread.start()
+    return thread, stop_event
 
 
 def wait_turn_end(rx: Receiver, gate: GatedPlayer, since_t: float,
@@ -184,6 +203,8 @@ def main():
     print(f"setupComplete: {time.monotonic() - t_connect:.2f}s")
     rx = Receiver(client, gate)
     rx.start()
+    silence_thread = None
+    silence_stop = None
     try:
         # 待機検証: 接続後 2 秒無音を送り、モデルが勝手に話さないか見る
         send_silence(client, 2.0)
@@ -200,10 +221,12 @@ def main():
             speech_end = speech_end_abs - rx.t0
             gate.release()   # 店員発話終了検出 (モックでは既知)
             # VAD のため無音を流し続けながら応答を待つ
-            silence_thread = threading.Thread(
-                target=lambda: send_silence(client, 8.0), daemon=True)
-            silence_thread.start()
-            how = wait_turn_end(rx, gate, since_t=speech_start)
+            silence_thread, silence_stop = start_silence_sender(client, 8.0)
+            try:
+                how = wait_turn_end(rx, gate, since_t=speech_start)
+            finally:
+                silence_stop.set()
+                silence_thread.join(timeout=2.0)
             first = gate.first_played_at
             latency = None if first is None else first - speech_end
             ai_pcm16 = resample_24k_to_16k(bytes(gate.played))
@@ -226,6 +249,10 @@ def main():
             timeline.append((f"ai{idx + 1}", ai_pcm16))
             time.sleep(0.5)
     finally:
+        if silence_stop is not None:
+            silence_stop.set()
+        if silence_thread is not None:
+            silence_thread.join(timeout=2.0)
         rx.stop_flag = True
         client.close()
 

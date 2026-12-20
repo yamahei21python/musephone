@@ -19,6 +19,34 @@ class TestParseBtProfile(unittest.TestCase):
         self.assertIsNone(observability.parse_bt_profile_state("nothing\n"))
 
 
+class TestCallDurationUnit(unittest.TestCase):
+    def _dur(self, start, end):
+        return observability._call_duration_seconds(
+            f"connectTime={start}\ndisconnectTime={end}")
+
+    def test_epoch_seconds_not_treated_as_ms(self):
+        self.assertEqual(self._dur(1700000000, 1700000045), 45.0)
+        self.assertEqual(self._dur(1000000000, 1000000001), 1.0)
+
+    def test_epoch_milliseconds(self):
+        self.assertEqual(self._dur(1700000000000, 1700000045000), 45.0)
+
+    def test_relative_seconds_and_boundary(self):
+        self.assertEqual(self._dur(1000, 1045), 45.0)
+        self.assertEqual(self._dur(1000, 4600), 3600.0)
+        self.assertIsNone(self._dur(1000, 4601))  # 相対値で3600超は判別不能
+
+    def test_mixed_units_and_negative_are_none(self):
+        self.assertIsNone(self._dur(1700000000, 1700000045000))
+        self.assertIsNone(self._dur(1700000045, 1700000000))
+        self.assertIsNone(observability._call_duration_seconds(
+            "connectTime=1000"))
+
+    def test_over_max_duration_is_none(self):
+        self.assertIsNone(
+            self._dur(1700000000000, 1700000000000 + 86401 * 1000))
+
+
 class TestSamplerSample(unittest.TestCase):
     def _state(self):
         return {

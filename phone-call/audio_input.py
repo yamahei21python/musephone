@@ -137,6 +137,10 @@ class GainNormalizer:
                 v = -SOFT_CLIP + (HARD_LIMIT - SOFT_CLIP) * math.tanh(
                     (v + SOFT_CLIP) / (HARD_LIMIT - SOFT_CLIP))
             out.append(int(max(-HARD_LIMIT, min(HARD_LIMIT, v))))
+        if not any(out):
+            # ゲート解放後の無音でも全ゼロPCMはLive切断要因 (§4) のため
+            # 微小ディザへ差し替える
+            return dither_frame(len(out))
         return struct.pack(f"<{len(out)}h", *out)
 
 

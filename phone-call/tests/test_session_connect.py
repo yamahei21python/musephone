@@ -1,4 +1,5 @@
 """session_connect.connect_to_pi のテスト (subprocess/socket mock)。"""
+import subprocess
 import unittest
 from unittest import mock
 
@@ -41,6 +42,38 @@ class TestConnectToPi(unittest.TestCase):
         self.assertEqual(err, ("token_fetch_failed", 255))
         cd.assert_not_called()
         self.assertEqual(marks, ["cred_fetched"])
+
+    def test_token_fetch_timeout(self):
+        marks, logs = [], []
+        with mock.patch.object(
+                session_connect.subprocess, "run",
+                side_effect=subprocess.TimeoutExpired("ssh", 60)), \
+                mock.patch.object(
+                    session_connect, "connect_direct") as cd:
+            conn, token, err = session_connect.connect_to_pi(
+                logs.append, marks.append)
+        self.assertIsNone(conn)
+        self.assertIsNone(token)
+        self.assertEqual(err[0], "token_fetch_failed")
+        self.assertIn("TimeoutExpired", err[1])
+        cd.assert_not_called()
+        self.assertEqual(marks, [])
+
+    def test_token_fetch_oserror(self):
+        marks, logs = [], []
+        with mock.patch.object(
+                session_connect.subprocess, "run",
+                side_effect=OSError("ssh not found")), \
+                mock.patch.object(
+                    session_connect, "connect_direct") as cd:
+            conn, token, err = session_connect.connect_to_pi(
+                logs.append, marks.append)
+        self.assertIsNone(conn)
+        self.assertIsNone(token)
+        self.assertEqual(err[0], "token_fetch_failed")
+        self.assertIn("OSError", err[1])
+        cd.assert_not_called()
+        self.assertEqual(marks, [])
 
     def test_retries_connect_direct(self):
         logs, marks = [], []

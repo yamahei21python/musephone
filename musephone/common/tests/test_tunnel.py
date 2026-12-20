@@ -237,5 +237,112 @@ class ConnectDirectTest(unittest.TestCase):
         self.assertEqual(str(cm.exception), tunnel._MISSING_PROXY_MSG)
 
 
+class HandshakeErrorCleanupTest(unittest.TestCase):
+    """R6-1-03: CONNECT中のsendall/recv OSError/Timeoutでcloseして再raise。"""
+
+    def _assert_cleanup(self, opener, exc):
+        for op in ("sendall", "recv"):
+            with self.subTest(op=op, exc=type(exc).__name__):
+                fake = _FakeSock([])
+                error = exc("handshake failure")
+                with _set_proxy("http://127.0.0.1:3130"):
+                    with mock.patch.object(
+                            tunnel.socket, "create_connection",
+                            return_value=fake):
+                        if op == "sendall":
+                            with mock.patch.object(
+                                    fake, "sendall", side_effect=error):
+                                with self.assertRaises(type(error)) as cm:
+                                    opener()
+                        else:
+                            with mock.patch.object(
+                                    fake, "recv", side_effect=error):
+                                with self.assertRaises(type(error)) as cm:
+                                    opener()
+                self.assertIs(cm.exception, error)
+                self.assertTrue(fake.closed)
+
+    def test_connect_direct_oserror_and_timeout_close_socket(self):
+        for exc in (OSError, TimeoutError):
+            self._assert_cleanup(lambda: tunnel.connect_direct(
+                "10.0.0.2", 19001), exc)
+
+    def test_open_tunnel_oserror_and_timeout_close_socket(self):
+        for exc in (OSError, TimeoutError):
+            self._assert_cleanup(lambda: tunnel.open_tunnel(
+                "10.0.0.2", 19001, keepalive=False), exc)
+
+
+class AuthEncodingAsymmetryTest(unittest.TestCase):
+    """R6-1-04: open_tunnel(unquote=False) と connect_direct(unquote=True) を固定。"""
+
+    ENCODED_URL = "http://us%40er:p%3Ass@127.0.0.1:3130"
+
+    def test_open_tunnel_sends_raw_percent_encoded_credentials(self):
+        fake = _FakeSock(
+            [b"HTTP/1.1 200 Connection established\r\n\r\n"])
+        with _set_proxy(self.ENCODED_URL):
+            with mock.patch.object(
+                    tunnel.socket, "create_connection",
+                    return_value=fake):
+                sock, early = tunnel.open_tunnel(
+                    "10.0.0.2", 19001, keepalive=False)
+        self.assertIs(sock, fake)
+        self.assertEqual(early, b"")
+        raw = base64.b64encode(b"us%40er:p%3Ass").decode()
+        decoded = base64.b64encode(b"us@er:p:ss").decode()
+        self.assertIn(
+            f"Proxy-Authorization: Basic {raw}".encode(), fake.sent)
+        self.assertNotIn(
+            f"Proxy-Authorization: Basic {decoded}".encode(), fake.sent)
+
+    def test_connect_direct_sends_decoded_credentials(self):
+        fake = _FakeSock(
+            [b"HTTP/1.1 200 Connection established\r\n\r\n"])
+        with _set_proxy(self.ENCODED_URL):
+            with mock.patch.object(
+                    tunnel.socket, "create_connection",
+                    return_value=fake):
+                sock = tunnel.connect_direct("10.0.0.2", 19001)
+        self.assertIs(sock, fake)
+        decoded = base64.b64encode(b"us@er:p:ss").decode()
+        raw = base64.b64encode(b"us%40er:p%3Ass").decode()
+        self.assertIn(
+            f"Proxy-Authorization: Basic {decoded}".encode(), fake.sent)
+        self.assertNotIn(
+            f"Proxy-Authorization: Basic {raw}".encode(), fake.sent)
+
+
+class InvalidPortTest(unittest.TestCase):
+    """R6-1-07: 不正ポートの ValueError を error_cls に変換。"""
+
+    class CustomError(Exception):
+        pass
+
+    def test_proxy_endpoint_converts_value_error_to_error_cls(self):
+        for url in ("http://127.0.0.1:notaport",
+                    "http://127.0.0.1:70000"):
+            with self.subTest(url=url):
+                with _set_proxy(url):
+                    with self.assertRaises(self.CustomError) as cm:
+                        tunnel.proxy_endpoint(error_cls=self.CustomError)
+                self.assertIn("ポート", str(cm.exception))
+
+    def test_open_tunnel_default_error_cls_on_invalid_port(self):
+        with _set_proxy("http://127.0.0.1:notaport"):
+            with self.assertRaises(SystemExit) as cm:
+                tunnel.open_tunnel("10.0.0.2", 19001)
+        self.assertIn("ポート", str(cm.exception))
+
+    def test_connect_direct_invalid_port_runtime_error(self):
+        with _set_proxy("http://127.0.0.1:notaport"):
+            with mock.patch.object(
+                    tunnel.socket, "create_connection") as conn:
+                with self.assertRaises(RuntimeError) as cm:
+                    tunnel.connect_direct("10.0.0.2", 19001)
+        self.assertIn("ポート", str(cm.exception))
+        conn.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -148,9 +148,10 @@ def save(orch):
     lines += ["", "## イベント"]
     for t, kind, detail in orch.events:
         lines.append(f"- [{t:7.2f}s] {kind} {detail}")
+    content = sanitize("\n".join(lines) + "\n")
     with open(os.path.join(HERE, f"{orch.save_prefix}-transcript.md"),
               "w") as f:
-        f.write("\n".join(lines) + "\n")
+        f.write(content)
     orch.timing.mark("save_end", orch.now())
     orch.log("saved", f"{orch.save_prefix}-user.wav / "
                       f"{orch.save_prefix}-ai.wav / "

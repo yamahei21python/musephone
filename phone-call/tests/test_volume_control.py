@@ -126,6 +126,12 @@ class TestVolumeKeyPlan(unittest.TestCase):
         self.assertEqual(pi_bridge.volume_key_plan(self._before(9)),
                          [(25, 3)])
 
+    def test_zero_press_stage_is_omitted(self):
+        # 現在値不明+target=0 で上げ0回の段を計画に含めない
+        self.assertEqual(pi_bridge.volume_key_plan({}, target=0),
+                         [(pi_bridge.VOLUME_DOWN_KEYEVENT,
+                           pi_bridge.SCO_VOLUME_MAX_PRESSES)])
+
     def test_up_when_below_target(self):
         # job=11後の現在値1等、目標未満なら上げて戻す
         self.assertEqual(pi_bridge.volume_key_plan(self._before(1)),

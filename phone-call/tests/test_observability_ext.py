@@ -68,6 +68,41 @@ class TestParseTelephonySignal(unittest.TestCase):
                 self.assertIsNone(v)
 
 
+class TestPiiMasking(unittest.TestCase):
+    def test_bt_profile_state_masks_mac_and_phone(self):
+        text = ("Headset State: connected AA:BB:CC:DD:EE:FF 09012345678\n")
+        r = observability.parse_bt_profile_state(text)
+        self.assertIsNotNone(r)
+        joined = "\n".join(r)
+        self.assertNotIn("AA:BB:CC:DD:EE:FF", joined)
+        self.assertNotIn("09012345678", joined)
+        self.assertIn("**:**:**:**:**:", joined)
+        self.assertIn("***5678", joined)
+
+    def test_telecom_end_fallback_masks_pii(self):
+        text = ("disconnect reason: 09012345678 "
+                "aa:bb:cc:dd:ee:ff\n")
+        r = observability.parse_telecom_end(text)
+        self.assertEqual(len(r["disconnect_causes"]), 1)
+        entry = r["disconnect_causes"][0]
+        self.assertNotIn("09012345678", entry)
+        self.assertNotIn("aa:bb:cc:dd:ee:ff", entry.lower())
+        self.assertIn("***5678", entry)
+        self.assertIn("**:**:**:**:**:", entry)
+
+    def test_summary_masks_raw_snapshot_lines(self):
+        s = observability.SystemSampler()
+        s.android_snapshots.append(
+            {"when": "t", "bt_profile": ["HFP 09012345678"]})
+        raw = ("Call id=1 state=ACTIVE\n"
+               "disconnect reason: 09012345678\n")
+        s.call_end_snapshots.append(
+            {"when": "t", **observability.parse_telecom_end(raw)})
+        summ = str(s.summary())
+        self.assertNotIn("09012345678", summ)
+        self.assertIn("***5678", summ)
+
+
 class TestSamplerSnapshots(unittest.TestCase):
     def test_telephony_snapshot(self):
         s = observability.SystemSampler()

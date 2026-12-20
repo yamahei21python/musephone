@@ -54,6 +54,15 @@ class TestGainNormalizer(unittest.TestCase):
             g.process(b"\x00\x00" * 320)
         self.assertEqual(g.gain, before)
 
+    def test_all_zero_silence_replaced_with_dither(self):
+        # ゲート解放後の無音でも全ゼロPCMは送らない (decisions §4)
+        g = GainNormalizer()
+        out = g.process(b"\x00\x00" * 320)
+        self.assertEqual(len(out), 640)
+        self.assertNotEqual(out, b"\x00\x00" * 320)
+        self.assertGreater(frame_rms(_samples(out)), 0.0)
+        self.assertLess(frame_rms(_samples(out)), 60)
+
 
 class TestInputProcessor(unittest.TestCase):
     def test_ringtone_held_then_speech_flush(self):
@@ -123,6 +132,14 @@ class TestInputProcessor(unittest.TestCase):
         self.assertIsNotNone(released_at)
         self.assertGreater(released_at, 5.0)
         self.assertLess(released_at, 6.5)
+
+    def test_gate_released_silence_returns_dither_not_zero(self):
+        p = InputProcessor()
+        p.gate_released = True
+        out = p.process(b"\x00\x00" * 320)
+        self.assertEqual(len(out), 1)
+        self.assertNotEqual(out[0], b"\x00\x00" * 320)
+        self.assertLess(frame_rms(_samples(out[0])), 60)
 
     def test_quiet_speech_agc_boosts_to_target(self):
         # 目標6相当の小さい発話 (RMS数百) をAGCが目標近辺まで持ち上げる

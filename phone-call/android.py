@@ -161,16 +161,20 @@ def volume_key_plan(before, target=SCO_VOLUME_TARGET_INDEX):
     """
     current = sco_current_value(before)
     if current is None:
-        return [(VOLUME_DOWN_KEYEVENT, SCO_VOLUME_MAX_PRESSES),
+        plan = [(VOLUME_DOWN_KEYEVENT, SCO_VOLUME_MAX_PRESSES),
                 (VOLUME_UP_KEYEVENT, target)]
-    diff = current - target
-    if diff > 0:
-        return [(VOLUME_DOWN_KEYEVENT,
-                 min(SCO_VOLUME_MAX_PRESSES, diff))]
-    if diff < 0:
-        return [(VOLUME_UP_KEYEVENT,
-                 min(SCO_VOLUME_MAX_PRESSES, -diff))]
-    return []
+    else:
+        diff = current - target
+        if diff > 0:
+            plan = [(VOLUME_DOWN_KEYEVENT,
+                     min(SCO_VOLUME_MAX_PRESSES, diff))]
+        elif diff < 0:
+            plan = [(VOLUME_UP_KEYEVENT,
+                     min(SCO_VOLUME_MAX_PRESSES, -diff))]
+        else:
+            plan = []
+    # 回数0の段は送信計画に含めない
+    return [(k, n) for k, n in plan if n > 0]
 
 
 def hangup(log=None):

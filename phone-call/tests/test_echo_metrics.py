@@ -80,6 +80,28 @@ class TestBestCorrelation(unittest.TestCase):
             echo_metrics.best_correlation([0.0] * 100, [1.0] * 50, 0),
             (0.0, None))  # 分母0 or 領域不足は skip
 
+    def test_negative_start_is_skipped_not_negative_sliced(self):
+        # 旧実装は start<0 の slice が末尾へ回り込み、負の遅延で誤一致した
+        rng = random.Random(3)
+        ai = [rng.uniform(0.5, 1.0) for _ in range(1000)]
+        user = [0.0] * 5000
+        user[3000:4000] = ai  # 正しい遅延は 750ms (start=3000)
+        corr, lag = echo_metrics.best_correlation(
+            user, ai, 0, lag_ms_range=(-1000, 1000, 50))
+        self.assertEqual(lag, 750)
+        self.assertGreater(corr, 0.99)
+
+    def test_start_zero_boundary_is_valid(self):
+        rng = random.Random(4)
+        ai = [rng.uniform(0.5, 1.0) for _ in range(1000)]
+        user = [0.0] * 5000
+        user[0:1000] = ai
+        # base=2000 で lag=-500ms -> start=0 (境界) は評価される
+        corr, lag = echo_metrics.best_correlation(
+            user, ai, 2000, lag_ms_range=(-500, 0, 50))
+        self.assertEqual(lag, -500)
+        self.assertGreater(corr, 0.99)
+
     def test_matches_legacy_oracle(self):
         rng = random.Random(42)
         ai16 = [rng.randint(-20000, 20000) for _ in range(4000 * 4)]

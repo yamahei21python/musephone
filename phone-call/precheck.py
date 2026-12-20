@@ -52,8 +52,10 @@ def run_precheck(bridge, deps):
         bridge.elog.emit("bt_reset", reset)
         sink, source, seen, card_id = bluez_nodes()
     # SCO対策: 発信前にプロファイルをaudio-gatewayへ寄せる
+    # (通話中はeSCO競合を踏むため idle 時のみ)
     _, profile = card_profile()
-    if card_id is not None and profile != "audio-gateway":
+    if (state == android.CALL_STATE_IDLE and card_id is not None
+            and profile != "audio-gateway"):
         log("precheck: profile", profile, "-> set audio-gateway")
         bridge.nodes = nodes_cls(sink, source, seen, card_id)
         bridge.try_profile_switch()

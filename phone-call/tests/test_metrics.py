@@ -101,6 +101,24 @@ class TestSeriesAndState(unittest.TestCase):
         self.assertEqual(out[0]["gain_min"], 1.2)
         self.assertEqual(len(out), 2)
 
+    def test_rms_mean_uses_rms_sample_count(self):
+        ss = SecondSeries()
+        ss.add(0.1, rms=800, gain=1.0)
+        ss.add(0.2, gain=2.0)     # RMS未観測は平均に含めない
+        ss.add(0.3, rms=1200)
+        out = ss.summary()
+        self.assertEqual(out[0]["rms_mean"], 1000)
+        self.assertEqual(out[0]["rms_max"], 1200)
+        self.assertEqual(out[0]["n"], 3)
+
+    def test_rms_mean_none_when_unobserved(self):
+        ss = SecondSeries()
+        ss.add(0.5, gain=1.5)
+        out = ss.summary()
+        self.assertIsNone(out[0]["rms_mean"])
+        self.assertIsNone(out[0]["rms_max"])
+        self.assertEqual(out[0]["gain_last"], 1.5)
+
     def test_state_transitions(self):
         st = StateTransitions()
         self.assertTrue(st.note(1.0, True))
@@ -173,6 +191,68 @@ class TestOrchestratorSummary(unittest.TestCase):
                     os.remove(p)
                 except OSError:
                     pass
+
+
+class TestReportSaveSanitize(unittest.TestCase):
+    def test_save_masks_phone_before_writing(self):
+        import report
+        from unittest import mock
+
+        class _Timing:
+            def __init__(self):
+                self.marks = {}
+
+            def mark(self, name, t, overwrite=False):
+                self.marks[name] = t
+
+            def durations(self):
+                return {}
+
+        class _Elog:
+            session = "s1"
+
+            def __init__(self):
+                self.events = []
+
+            def emit(self, ev, data=None):
+                self.events.append((ev, data))
+
+        class _Orch:
+            def __init__(self):
+                self.timing = _Timing()
+                self.user_pcm = bytearray(b"\x00\x00" * 10)
+                self.ai_pcm = bytearray(b"\x00\x00" * 10)
+                self.title = "記録 09012345678"
+                self.number = "09012345678"
+                self.offhook_at = 1.0
+                self.answered_speech_at = 2.0
+                self.first_ai_at = 3.0
+                self.gate_discarded = 0
+                self.gate_released = True
+                self.failure_reason = None
+                self.conversation_established = lambda: True
+                self.transcripts = [(1.0, "user", "電話 090-1234-5678 です")]
+                self.events = [(2.0, "log", "call 09012345678")]
+                self.save_prefix = "test-report-sanitize"
+                self.user_frames = 1
+                self.ai_frames = 1
+                self.now = lambda: 4.0
+
+            def log(self, *a):
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            orch = _Orch()
+            orch.elog = _Elog()
+            with mock.patch.object(report, "HERE", td):
+                report.save(orch)
+            with open(os.path.join(td,
+                                   "test-report-sanitize-transcript.md")) as f:
+                content = f.read()
+        self.assertNotIn("09012345678", content)
+        self.assertNotIn("090-1234-5678", content)
+        self.assertIn("***5678", content)
+        self.assertIn("記録 ***5678", content)
 
 
 if __name__ == "__main__":

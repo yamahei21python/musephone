@@ -79,6 +79,25 @@ class TestLineDial(unittest.TestCase):
             "python3 ~/musephone/phone-call/line_dial_pi.py",
         ])
 
+    def test_remote_dir_with_spaces_is_quoted(self):
+        name = "山田 太郎"
+        done = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout="LINE_VOICE_CALL_TAPPED\n",
+            stderr="")
+        env = {"LINE_FRIEND_NAME": name,
+               "MUSEPHONE_PI_DIR": "/opt/my phone/phone-call"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            with mock.patch.object(line_call.subprocess, "run",
+                                   return_value=done) as run:
+                line_call.line_dial(lambda k, d="": None)
+        cmd = run.call_args[0][0]
+        script = "/opt/my phone/phone-call/line_dial_pi.py"
+        self.assertEqual(
+            cmd[-1],
+            f"LINE_FRIEND_NAME={shlex.quote(name)} "
+            f"python3 {shlex.quote(script)}")
+        self.assertIn(script, shlex.split(cmd[-1]))
+
     def test_ssh_options_include_identity_and_batch_mode(self):
         run, _ = self._run(stdout="LINE_VOICE_CALL_TAPPED\n")
         cmd = run.call_args[0][0]

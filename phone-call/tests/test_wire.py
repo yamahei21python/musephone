@@ -122,6 +122,26 @@ class TestFrameChannel(unittest.TestCase):
         self.assertTrue(closed)
         _ = tx
 
+    def test_type_bye_reexported(self):
+        from musephone.common import framing
+        self.assertIs(wire.TYPE_BYE, framing.TYPE_BYE)
+        self.assertEqual(wire.TYPE_BYE, 3)
+
+    def test_type_bye_frame_ignored_by_recv(self):
+        rx = wire.FrameChannel(self.sb)
+        audio, ctrl, closed = [], [], []
+        t = self._start_recv(rx, audio, ctrl, closed)
+        bye = pack_frame(1, 0, b"", wire.TYPE_BYE)
+        audio_frame = pack_frame(2, 0, b"ok", wire.TYPE_AUDIO)
+        self.sa.sendall(LEN.pack(len(bye)) + bye
+                        + LEN.pack(len(audio_frame)) + audio_frame)
+        self.sa.close()
+        t.join(timeout=2)
+        self.assertEqual(audio, [b"ok"])
+        self.assertEqual(ctrl, [])
+        self.assertTrue(closed)
+        self.assertEqual(rx.last_seq, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

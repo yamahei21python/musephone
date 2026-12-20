@@ -142,12 +142,13 @@ class SecondSeries:
         if b not in self.buckets:
             if len(self.buckets) >= self.max_buckets:
                 return
-            self.buckets[b] = {"t": b, "n": 0, "rms_sum": 0.0,
+            self.buckets[b] = {"t": b, "n": 0, "rms_n": 0, "rms_sum": 0.0,
                                "rms_max": 0.0, "gain_min": None,
                                "gain_max": None, "gain_last": None}
         bk = self.buckets[b]
         bk["n"] += 1
         if rms is not None:
+            bk["rms_n"] += 1
             bk["rms_sum"] += rms
             bk["rms_max"] = max(bk["rms_max"], rms)
         if gain is not None:
@@ -161,10 +162,13 @@ class SecondSeries:
         out = []
         for b in sorted(self.buckets):
             bk = self.buckets[b]
+            # rms_mean は RMS を観測したサンプルだけで平均する
+            rms_n = bk.get("rms_n", 0)
             out.append({
                 "t": bk["t"], "n": bk["n"],
-                "rms_mean": round(bk["rms_sum"] / bk["n"]) if bk["n"] else 0,
-                "rms_max": round(bk["rms_max"]),
+                "rms_mean": (round(bk["rms_sum"] / rms_n)
+                             if rms_n else None),
+                "rms_max": round(bk["rms_max"]) if rms_n else None,
                 "gain_min": bk["gain_min"], "gain_max": bk["gain_max"],
                 "gain_last": bk["gain_last"],
             })

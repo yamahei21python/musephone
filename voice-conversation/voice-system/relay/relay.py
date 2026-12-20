@@ -60,6 +60,21 @@ MASK_KEY_RE = re.compile(
     r"|token|token_name|password|passwd|secret|cookie|device_token)$",
     re.IGNORECASE)
 MAX_FIELD_LEN = 512
+MAX_LIST_ITEMS = 20
+
+
+def _mask_value(value):
+    if isinstance(value, (bytes, bytearray)):
+        return "[BINARY %dB]" % len(value)
+    if isinstance(value, str):
+        return value if len(value) <= MAX_FIELD_LEN else "[OVERSIZE]"
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, (list, tuple)):
+        return [_mask_value(v) for v in list(value)[:MAX_LIST_ITEMS]]
+    if isinstance(value, dict):
+        return mask_fields(value)
+    return str(value)[:MAX_FIELD_LEN]
 
 
 def mask_fields(fields):
@@ -71,14 +86,8 @@ def mask_fields(fields):
         name = str(key)
         if MASK_KEY_RE.match(name):
             out[name] = "[MASKED]"
-        elif isinstance(value, (bytes, bytearray)):
-            out[name] = "[BINARY %dB]" % len(value)
-        elif isinstance(value, str):
-            out[name] = value if len(value) <= MAX_FIELD_LEN else "[OVERSIZE]"
-        elif value is None or isinstance(value, (bool, int, float)):
-            out[name] = value
         else:
-            out[name] = str(value)[:MAX_FIELD_LEN]
+            out[name] = _mask_value(value)
     return out
 
 
@@ -208,6 +217,7 @@ class H(BaseHTTPRequestHandler):
             log_event("device token provisioned via one-time setup endpoint")
             return self._send(200, {"ok": True, "token_set": True})
         if not self._auth_ok():
+            self.close_connection = True
             return self._send(401, {"error": "unauthorized"})
         conn = db()
         if p == "/status":
@@ -227,6 +237,9 @@ class H(BaseHTTPRequestHandler):
             conn.close()
             return self._send(200, {"results": [result_view(r) for r in rows]})
         if p == "/token/pending":
+            # RMW (pop one token) is serialised with BEGIN IMMEDIATE so two
+            # concurrent GETs cannot hand out the same single-use token.
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT v FROM kv WHERE k='live_tokens'").fetchone()
             stack = []
             if row:
@@ -310,6 +323,10 @@ class H(BaseHTTPRequestHandler):
     def _post(self):
         p = self.path.split("?")[0]
         if not self._auth_ok():
+            # Close instead of reading the body: an early 401 must not leave
+            # unread bytes on a keep-alive connection to desync the next
+            # request.
+            self.close_connection = True
             return self._send(401, {"error": "unauthorized"})
         raw = self._body()
         if raw is None:
@@ -434,6 +451,8 @@ class H(BaseHTTPRequestHandler):
             # Mailbox is a small FIFO stack (cap 5): each Live (re)connect
             # consumes one token, so a stocked stack lets the client heal
             # across reconnects without waiting for the next deposit.
+            # BEGIN IMMEDIATE serialises concurrent deposits with /token/pending.
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT v FROM kv WHERE k='live_tokens'").fetchone()
             stack = []
             if row:

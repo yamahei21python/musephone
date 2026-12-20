@@ -25,7 +25,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gemini_live import build_system_prompt, extract_vocabulary
-from jobs import ApprovalRequired, JobQueue
+from jobs import ApprovalRequired, InvalidTransition, JobQueue
 
 NUMBER_RE = re.compile(r"^0\d{9,10}$")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -90,12 +90,28 @@ def cmd_show(q, args):
     return 0
 
 
+def _mark_failed(q, job_id, error, transcript=None):
+    """talking以降の失敗を確実にfailedへ反映する (best effort)。"""
+    try:
+        if transcript is not None:
+            q.transition(job_id, "failed", error=error,
+                         transcript=transcript)
+        else:
+            q.fail(job_id, error)
+    except Exception:
+        pass
+
+
 def cmd_dial(q, args, orchestrator_factory=None):
     """承認済みジョブのみ発信。orchestrator_factory はテスト差し替え用。"""
     if not args.approved:
         print("--approved が必要です (本人の発信前承認なしに発信しない)")
         return 2
-    job = q.get(args.job)
+    try:
+        job = q.get(args.job)
+    except KeyError:
+        print(f"ジョブが存在しません: id={args.job}")
+        return 2
     if not NUMBER_RE.match(job["destination"]):
         print(f"番号形式が不正です: {job['destination']}")
         return 2
@@ -105,61 +121,72 @@ def cmd_dial(q, args, orchestrator_factory=None):
     except ApprovalRequired as e:
         print(f"発信不可: {e}")
         return 2
-    q.transition(args.job, "talking")
-    if orchestrator_factory is None:
-        from test_call import Orchestrator
-        orchestrator_factory = Orchestrator
-    orch = orchestrator_factory(
-        dial=True, approved=True, number=job["destination"],
-        job=store_job_dict(job),
-        save_prefix=f"store-call-{args.job}",
-        title=f"店舗発信記録 job={args.job} 用件={job['purpose']}")
+    except InvalidTransition as e:
+        print(f"発信不可: {e}")
+        return 2
     try:
+        q.transition(args.job, "talking")
+    except (InvalidTransition, KeyError) as e:
+        print(f"発信不可: {e}")
+        return 2
+    transcript = None
+    try:
+        if orchestrator_factory is None:
+            from test_call import Orchestrator
+            orchestrator_factory = Orchestrator
+        orch = orchestrator_factory(
+            dial=True, approved=True, number=job["destination"],
+            job=store_job_dict(job),
+            save_prefix=f"store-call-{args.job}",
+            title=f"店舗発信記録 job={args.job} 用件={job['purpose']}")
         rc = orch.run()
+        transcript = orch.transcript_text()
+        # 会話成立条件: ゲート解放+相手発話の文字起こし。無音・ゲート
+        # 未解放は rc=0 でも done にしない (2026-12-20 store-call-2)。
+        established_fn = getattr(orch, "conversation_established", None)
+        if callable(established_fn):
+            established = bool(established_fn())
+        else:
+            established = any(
+                "] user:" in ln and ln.split("] user:", 1)[1].strip()
+                for ln in transcript.splitlines())
+        if rc == 0 and not established:
+            reason = getattr(orch, "failure_reason", None) or "no_conversation"
+            q.transition(args.job, "failed",
+                         error=f"no_conversation: {reason}",
+                         transcript=transcript)
+            print(f"失敗: job={args.job} 会話不成立 ({reason})")
+            return 1
+        # 目的完了判定: 用件提示+相手回答+復唱到達 (または断り/留守電)。
+        # 挨拶途中のLive切断等をdoneにしない (2026-12-20 job=6)。
+        purpose_fn = getattr(orch, "purpose_completed", None)
+        if rc == 0 and callable(purpose_fn) and not purpose_fn():
+            stage = getattr(getattr(orch, "stage_tracker", None),
+                            "stage", "unknown")
+            q.transition(args.job, "failed",
+                         error=f"purpose_incomplete:stage={stage}",
+                         transcript=transcript)
+            print(f"失敗: job={args.job} 目的未達 (stage={stage})")
+            return 1
+        if rc == 0:
+            # 要約は文字起こしの相手発話抜粋 (判断・要約の確定はMuse側)
+            user_lines = [ln for ln in transcript.splitlines()
+                          if "] user:" in ln]
+            summary = "\n".join(user_lines) or "(相手発話の文字起こしなし)"
+            q.complete(args.job, transcript, summary)
+            print(f"完了: job={args.job} "
+                  f"記録 store-call-{args.job}-transcript.md")
+            return 0
+        reason = getattr(orch, "failure_reason", None)
+        q.transition(args.job, "failed",
+                     error=f"orchestrator rc={rc} {reason or ''}".strip(),
+                     transcript=transcript)
+        print(f"失敗: job={args.job} rc={rc} {reason or ''}")
+        return 1
     except Exception as e:
-        q.fail(args.job, f"orchestrator error: {e}")
+        _mark_failed(q, args.job, f"orchestrator error: {e}", transcript)
         print(f"失敗: {e}")
         return 1
-    transcript = orch.transcript_text()
-    # 会話成立条件: ゲート解放+相手発話の文字起こし。無音・ゲート
-    # 未解放は rc=0 でも done にしない (2026-12-20 store-call-2)。
-    established_fn = getattr(orch, "conversation_established", None)
-    if callable(established_fn):
-        established = bool(established_fn())
-    else:
-        established = any("] user:" in ln and ln.split("] user:", 1)[1].strip()
-                          for ln in transcript.splitlines())
-    if rc == 0 and not established:
-        reason = getattr(orch, "failure_reason", None) or "no_conversation"
-        q.transition(args.job, "failed",
-                     error=f"no_conversation: {reason}",
-                     transcript=transcript)
-        print(f"失敗: job={args.job} 会話不成立 ({reason})")
-        return 1
-    # 目的完了判定: 用件提示+相手回答+復唱到達 (または断り/留守電)。
-    # 挨拶途中のLive切断等をdoneにしない (2026-12-20 job=6)。
-    purpose_fn = getattr(orch, "purpose_completed", None)
-    if rc == 0 and callable(purpose_fn) and not purpose_fn():
-        stage = getattr(getattr(orch, "stage_tracker", None),
-                        "stage", "unknown")
-        q.transition(args.job, "failed",
-                     error=f"purpose_incomplete:stage={stage}",
-                     transcript=transcript)
-        print(f"失敗: job={args.job} 目的未達 (stage={stage})")
-        return 1
-    if rc == 0:
-        # 要約は文字起こしの相手発話抜粋 (判断・要約の確定はMuse側で行う)
-        user_lines = [ln for ln in transcript.splitlines() if "] user:" in ln]
-        summary = "\n".join(user_lines) or "(相手発話の文字起こしなし)"
-        q.complete(args.job, transcript, summary)
-        print(f"完了: job={args.job} 記録 store-call-{args.job}-transcript.md")
-        return 0
-    reason = getattr(orch, "failure_reason", None)
-    q.transition(args.job, "failed",
-                 error=f"orchestrator rc={rc} {reason or ''}".strip(),
-                 transcript=transcript)
-    print(f"失敗: job={args.job} rc={rc} {reason or ''}")
-    return 1
 
 
 def main(argv=None):
@@ -182,8 +209,15 @@ def main(argv=None):
     p.add_argument("--approved", action="store_true")
     args = ap.parse_args(argv)
     q = JobQueue(args.db)
-    return {"enqueue": cmd_enqueue, "approve": cmd_approve,
-            "show": cmd_show, "dial": cmd_dial}[args.cmd](q, args)
+    try:
+        return {"enqueue": cmd_enqueue, "approve": cmd_approve,
+                "show": cmd_show, "dial": cmd_dial}[args.cmd](q, args)
+    except KeyError as e:
+        print(f"エラー: ジョブが存在しません: {e}")
+        return 2
+    except InvalidTransition as e:
+        print(f"エラー: 遷移不可: {e}")
+        return 2
 
 
 if __name__ == "__main__":

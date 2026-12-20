@@ -99,11 +99,55 @@ _NETWORK_TYPE_RE = re.compile(
     r"\b(" + "|".join(re.escape(x) for x in _NETWORK_TYPES) + r")\b")
 
 
+_EPOCH_S_MIN = 10 ** 9
+_EPOCH_MS_MIN = 10 ** 12
+_MAX_CALL_S = 24 * 3600
+_REL_MAX_S = 3600
+_MAC_RE = re.compile(r"(?i)(?<![0-9a-f])([0-9a-f]{2}(?::[0-9a-f]{2}){5})(?![0-9a-f])")
+_PHONE_RE = re.compile(r"(?<![\d+])0\d{9,10}(?!\d)")
+
+
+def _mask_mac(text):
+    def repl(m):
+        mac = m.group(1).upper()
+        return "**:**:**:**:**:" + mac[-2:]
+    return _MAC_RE.sub(repl, text)
+
+
+def _mask_text(text):
+    return _PHONE_RE.sub(lambda m: "***" + m.group()[-4:],
+                         _mask_mac(text))
+
+
+def _mask_tree(obj):
+    if isinstance(obj, dict):
+        return {k: _mask_tree(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_mask_tree(v) for v in obj]
+    if isinstance(obj, str):
+        return _mask_text(obj)
+    return obj
+
+
+def _infer_ts_unit(start, end):
+    """時刻値の単位を推定する。判別不能は None。"""
+    if start >= _EPOCH_MS_MIN and end >= _EPOCH_MS_MIN:
+        return "ms"
+    if _EPOCH_S_MIN <= start < _EPOCH_MS_MIN and \
+            _EPOCH_S_MIN <= end < _EPOCH_MS_MIN:
+        return "s"
+    if start < _EPOCH_S_MIN and end < _EPOCH_S_MIN:
+        return "relative"
+    return None
+
+
 def _call_duration_seconds(text):
     """connectTime と切断/終了時刻から通話秒数を計算できる場合だけ返す。
 
-    タイムスタンプの単位が不明な端末があるため、差分が極端に大きい場合は
-    ミリ秒とみなし、それ以外は秒として扱う。値が無い/負なら None。
+    時刻値の単位を明示的に判定する:
+      epoch ms (>=1e12) -> ms、epoch s (1e9..1e12) -> s、
+      それ未満の相対値 -> 秒 (差分>3600は判別不能で None)。
+    単位が混在/負/非現実的な長さは None。
     """
     m_c = re.search(r"connectTime\s*[=:]\s*(\d+)", text or "")
     if not m_c:
@@ -116,9 +160,18 @@ def _call_duration_seconds(text):
     diff = end - start
     if diff < 0:
         return None
-    if start >= 10 ** 9 or diff > 3600:
-        return round(diff / 1000.0, 1)
-    return float(diff)
+    unit = _infer_ts_unit(start, end)
+    if unit is None:
+        return None
+    if unit == "ms":
+        dur = diff / 1000.0
+    else:
+        if unit == "relative" and diff > _REL_MAX_S:
+            return None
+        dur = float(diff)
+    if dur > _MAX_CALL_S:
+        return None
+    return round(dur, 1)
 
 
 def parse_telecom_end(text):
@@ -139,7 +192,7 @@ def parse_telecom_end(text):
         codes = _DISCONNECT_CODE_RE.findall(line)
         entries = [c for c in codes if not c.startswith("DISCONNECT")]
         if not entries:
-            entries = [line.strip()[:160]]
+            entries = [_mask_text(line.strip())[:160]]
         for e in entries:
             if e not in disconnect_causes:
                 disconnect_causes.append(e)
@@ -188,7 +241,7 @@ def parse_bt_profile_state(text):
         low = line.lower()
         if ("headset" in low or "hfp" in low) and \
                 any(w in low for w in ("connected", "state", "audio")):
-            hits.append(line.strip()[:160])
+            hits.append(_mask_text(line.strip())[:160])
         if len(hits) >= 5:
             break
     return hits or None
@@ -339,8 +392,10 @@ class SystemSampler:
         return snap
 
     def summary(self):
-        return {"samples": self.samples, "series": self.stats.summary(),
-                "service_states": self.service_states,
-                "android_snapshots": self.android_snapshots,
-                "telephony": self.telephony,
-                "call_end_snapshots": self.call_end_snapshots}
+        return {
+            "samples": self.samples, "series": self.stats.summary(),
+            "service_states": _mask_tree(self.service_states),
+            "android_snapshots": _mask_tree(self.android_snapshots),
+            "telephony": _mask_tree(self.telephony),
+            "call_end_snapshots": _mask_tree(self.call_end_snapshots),
+        }

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Phase 1.5 自動テスト。実行: python3 -m unittest discover -s tests -v"""
+import socket
 import time
 import unittest
+from unittest import mock
 
 import helpers  # noqa: F401
 import audio_relay
@@ -38,6 +40,92 @@ class TestOpusCodec(unittest.TestCase):
         plc = c.decode(None)
         c.close()
         self.assertEqual(len(plc), 640)
+
+
+class TestTcpReceiverSafety(unittest.TestCase):
+    def _rx(self):
+        return audio_relay.TcpReceiver(
+            0, codec.PcmMockCodec(), lambda pcm: None, host="127.0.0.1")
+
+    def test_oversized_flen_closes_sockets(self):
+        rx = self._rx()
+        rx.start()
+        s = socket.create_connection(("127.0.0.1", rx.port), timeout=5)
+        try:
+            s.sendall(audio_relay.LEN.pack(audio_relay.MAX_FRAME_BYTES + 1))
+        finally:
+            s.close()
+        rx.join(timeout=3)
+        self.assertFalse(rx.is_alive())
+        self.assertEqual(rx.srv.fileno(), -1)
+
+    def test_zero_flen_closes_sockets(self):
+        rx = self._rx()
+        rx.start()
+        s = socket.create_connection(("127.0.0.1", rx.port), timeout=5)
+        try:
+            s.sendall(audio_relay.LEN.pack(0))
+        finally:
+            s.close()
+        rx.join(timeout=3)
+        self.assertFalse(rx.is_alive())
+        self.assertEqual(rx.srv.fileno(), -1)
+
+    def test_client_disconnect_closes_srv(self):
+        rx = self._rx()
+        rx.start()
+        s = socket.create_connection(("127.0.0.1", rx.port), timeout=5)
+        s.close()
+        rx.join(timeout=3)
+        self.assertFalse(rx.is_alive())
+        self.assertEqual(rx.srv.fileno(), -1)
+
+
+class _FakeFn:
+    def __init__(self, fn):
+        self.fn = fn
+        self.restype = None
+
+    def __call__(self, *args):
+        return self.fn(*args)
+
+
+class _FakeOpusLib:
+    def __init__(self, enc=101, dec=202):
+        self.opus_encoder_create = _FakeFn(lambda *a: enc)
+        self.opus_decoder_create = _FakeFn(lambda *a: dec)
+        self.opus_encoder_ctl = lambda *a: 0
+        self.enc_destroyed = []
+        self.dec_destroyed = []
+
+    def opus_encoder_destroy(self, p):
+        self.enc_destroyed.append(getattr(p, "value", p))
+
+    def opus_decoder_destroy(self, p):
+        self.dec_destroyed.append(getattr(p, "value", p))
+
+
+class TestOpusCodecLifecycle(unittest.TestCase):
+    def test_close_is_idempotent(self):
+        lib = _FakeOpusLib()
+        with mock.patch.object(codec, "resolve_opus_library",
+                               return_value=lib):
+            c = codec.OpusCodec()
+            c.close()
+            c.close()
+        self.assertEqual(lib.enc_destroyed, [101])
+        self.assertEqual(lib.dec_destroyed, [202])
+        self.assertIsNone(c.enc)
+        self.assertIsNone(c.dec)
+
+    def test_decoder_failure_destroys_encoder(self):
+        lib = _FakeOpusLib(dec=0)
+        with mock.patch.object(codec, "resolve_opus_library",
+                               return_value=lib):
+            with self.assertRaises(RuntimeError):
+                codec.OpusCodec()
+        self.assertEqual(lib.enc_destroyed, [101])
+        self.assertEqual(lib.dec_destroyed, [])
 
 
 class TestUdpRelay(unittest.TestCase):

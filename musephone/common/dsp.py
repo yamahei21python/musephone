@@ -5,6 +5,7 @@ audio_input.py から利用される低レベル処理を集約する。
 """
 import math
 import struct
+import threading
 
 SAMPLE_RATE = 16000
 FRAME_MS = 20
@@ -52,8 +53,11 @@ def spectral_concentration(samples):
 
 
 def is_tone_frame(samples, rms):
-    """呼出音等の純音フレームか。発話を誤判定しないよう複合条件。"""
-    if rms < TONE_RMS_MIN:
+    """呼出音等の純音フレームか。発話を誤判定しないよう複合条件。
+
+    空 samples は False (max() の例外や誤判定を避ける)。
+    """
+    if not samples or rms < TONE_RMS_MIN:
         return False
     peak = max(abs(s) for s in samples)
     if peak / rms > TONE_CREST_MAX:
@@ -105,14 +109,20 @@ def frame_rms(pcm):
 # ゲート前・EchoMute中の「無音」は微小ディザノイズ (RMS約17、
 # VAD・発話判定閾値60未満) に置き換える。
 _DITHER_STATE = [0x2545F491]
+_DITHER_LOCK = threading.Lock()
 
 
 def dither_frame(n_samples=FRAME_SAMPLES):
-    """微小ディザノイズのPCMフレーム (決定的LCG、振幅±30)。"""
-    x = _DITHER_STATE[0]
-    out = []
-    for _ in range(n_samples):
-        x = (1103515245 * x + 12345) & 0x7FFFFFFF
-        out.append((x >> 16) % 61 - 30)
-    _DITHER_STATE[0] = x
-    return struct.pack(f"<{n_samples}h", *out)
+    """微小ディザノイズのPCMフレーム (決定的LCG、振幅±30)。
+
+    共有状態 _DITHER_STATE の読み書きとフレーム生成を _DITHER_LOCK で
+    直列化する (並行呼び出しでも系列が重複しない)。
+    """
+    with _DITHER_LOCK:
+        x = _DITHER_STATE[0]
+        out = []
+        for _ in range(n_samples):
+            x = (1103515245 * x + 12345) & 0x7FFFFFFF
+            out.append((x >> 16) % 61 - 30)
+        _DITHER_STATE[0] = x
+        return struct.pack(f"<{n_samples}h", *out)

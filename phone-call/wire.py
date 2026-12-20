@@ -15,6 +15,7 @@ if _ROOT not in sys.path:
 from musephone.common.framing import (  # noqa: F401 (再エクスポート)
     FrameChannel,
     TYPE_AUDIO,
+    TYPE_BYE,
     TYPE_CTRL,
     pack_frame,
     unpack_frame,

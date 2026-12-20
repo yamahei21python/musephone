@@ -84,6 +84,21 @@ class TestFailClosed(unittest.TestCase):
                            "approved": True})
                 run.assert_not_called()
 
+    def test_non_ascii_token_uses_bytes_compare(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            b = make_bridge(tmp, token="秘密トークン")
+            b.on_ctrl({"cmd": "auth", "token": "ちがう"})
+            self.assertFalse(b.authed)
+            self.assertFalse(b.link.ctrl[-1]["ok"])
+            b.on_ctrl({"cmd": "auth", "token": "秘密トークン"})
+            self.assertTrue(b.authed)
+            self.assertTrue(b.link.ctrl[-1]["ok"])
+            # 非ASCII入力でもascii token は fail-closed
+            b2 = make_bridge(tmp, token="secret-token")
+            b2.on_ctrl({"cmd": "auth", "token": "日本語トークン"})
+            self.assertFalse(b2.authed)
+            self.assertFalse(b2.link.ctrl[-1]["ok"])
+
     def test_allow_no_auth_arg_removed(self):
         # 旧SSH認証済み経路の例外は削除。allow_no_auth 引数は存在しない
         with tempfile.TemporaryDirectory() as tmp:

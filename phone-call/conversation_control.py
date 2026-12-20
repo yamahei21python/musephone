@@ -247,7 +247,7 @@ VOICEMAIL_MARKERS = ("留守番電話", "留守電", "メッセージをどう�
 class ConversationStageTracker:
     """文字起こしから台本の段階遷移を判定する (純粋ロジック)。
 
-    段階: waiting -> greeting -> purpose -> awaiting_answer -> answer
+    段階: waiting -> greeting -> purpose -> answer
           -> repeat -> closing / declined / voicemail
     purpose_completed: 用件提示後に相手回答があり、復唱/確認まで
     到達した場合、または相手が断った/留守電だった場合 (正当な結末)。

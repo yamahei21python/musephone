@@ -1,10 +1,13 @@
 import os
+import subprocess
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 import helpers  # noqa: F401
-from pi_bridge import filter_btmon_lines, parse_tap_target, prune_btmon_files
+from pi_bridge import (BtmonCapture, filter_btmon_lines, parse_tap_target,
+                       prune_btmon_files)
 
 UI_XML = (
     '<hierarchy>'
@@ -92,6 +95,42 @@ class TestPruneBtmonFiles(unittest.TestCase):
 
     def test_missing_dir(self):
         self.assertEqual(prune_btmon_files("/nonexistent-dir-xyz"), [])
+
+
+class TestBtmonCaptureStop(unittest.TestCase):
+    def test_chown_timeout_does_not_raise(self):
+        with tempfile.TemporaryDirectory() as d:
+            cap = BtmonCapture(d, "suffix")
+            with mock.patch.object(
+                    subprocess, "run",
+                    side_effect=subprocess.TimeoutExpired("sudo", 10)):
+                stats = cap.stop()
+            self.assertEqual(stats["bytes"], 0)
+            self.assertIn("error", stats)
+            self.assertIn("txt_lines", stats)
+
+    def test_bridge_cleanup_survives_btmon_error(self):
+        import pi_bridge
+        with tempfile.TemporaryDirectory() as tmp:
+            b = helpers.make_bridge(tmp)
+            b.link.sock = mock.Mock()
+            b.btmon = mock.Mock()
+            b.btmon.stop.side_effect = subprocess.TimeoutExpired("btmon", 10)
+            b.enc, b.dec = mock.Mock(), mock.Mock()
+            with mock.patch.object(pi_bridge, "go_home") as go_home, \
+                    mock.patch.object(pi_bridge.time, "sleep"), \
+                    mock.patch.object(b, "ensure_hangup"), \
+                    mock.patch.object(b, "_call_end_snapshot_async"):
+                b._cleanup()
+            go_home.assert_called_once()
+            b.btmon.stop.assert_called_once()
+            b.enc.close.assert_called_once()
+            b.dec.close.assert_called_once()
+            b.link.sock.close.assert_called_once()
+            self.assertTrue(b.user_raw.closed)
+            self.assertTrue(b.ai_raw.closed)
+            self.assertTrue(any(e["kind"] == "btmon_stop_error"
+                                for e in b.pi_errors))
 
 
 if __name__ == "__main__":

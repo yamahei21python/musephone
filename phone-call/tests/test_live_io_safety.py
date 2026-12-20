@@ -235,6 +235,32 @@ class TestRecvJsonResume(unittest.TestCase):
         self.assertEqual(c.recv_json(timeout=1), {"ok": True})
         self.assertEqual(sock.timeout, 20)
 
+    def test_await_setup_counts_message_once(self):
+        frame = make_frame(0x1, json.dumps({"setupComplete": {}}).encode())
+        c = RealLiveClient(JOB)
+        c.sock = FakeSock([frame])
+        msg = c._await_setup(timeout=1)
+        self.assertEqual(msg, {"setupComplete": {}})
+        # recv_json の note_server_message と二重計上しない
+        self.assertEqual(c.messages_received, 1)
+
+    def test_pong_control_frame_not_treated_as_data(self):
+        pong = make_frame(0xA, b"hi")
+        text = make_frame(0x1, json.dumps({"ok": True}).encode())
+        c = RealLiveClient(JOB)
+        c.sock = FakeSock([pong, text])
+        self.assertEqual(c.recv_json(timeout=1), {"ok": True})
+        self.assertEqual(c._frag_payload, b"")
+
+    def test_pong_between_fragments_ignored(self):
+        f1 = make_frame(0x1, b'{"a":', fin=False)
+        pong = make_frame(0xA, b"")
+        f2 = make_frame(0x0, b"1}", fin=True)
+        c = RealLiveClient(JOB)
+        c.sock = FakeSock([f1, pong, f2])
+        self.assertEqual(c.recv_json(timeout=1), {"a": 1})
+        self.assertEqual(c._frag_payload, b"")
+
 
 class TestIoLockSerialization(unittest.TestCase):
     def test_send_waits_while_lock_held(self):

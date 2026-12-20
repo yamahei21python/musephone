@@ -99,8 +99,8 @@ def extract_vocabulary(job):
     認識バイアス (customVocabulary) と台本プロンプトの想定語彙に使う。
     例: purpose「サンプル薬局中央店への在庫確認」+
     question「サンプル錠剤120錠の在庫と値段」
-    -> [サンプル薬局中央店, サンプル薬局, 中央店,
-        サンプル錠剤, サンプル, サンプル, 120錠]
+    -> [サンプル薬局中央店, サンプル, 薬局中央店,
+        サンプル薬局中央, サンプル錠剤, 120錠]
     """
     vocab = []
 
@@ -451,22 +451,26 @@ class RealLiveClient:
         """制御フレームを処理する (呼び出し側の _io_lock 内で呼ぶ)。
 
         "pong": ping処理済み (継続), "closed": close処理済み (終端None),
-        None: 非制御フレーム。
+        "ignored": PONG等の制御フレームを消費して無視,
+        None: 非制御フレーム (データ)。
         """
-        if opcode == WS_OP_PING:      # ping -> pong (RLock再入)
-            self._send_frame(WS_OP_PONG, data)
-            return "pong"
-        if opcode == WS_OP_CLOSE:     # close
-            code = (struct.unpack(">H", data[:WS_CLOSE_CODE_LEN])[0]
-                    if len(data) >= WS_CLOSE_CODE_LEN else None)
-            reason = (data[WS_CLOSE_CODE_LEN:].decode("utf-8", "replace")
-                      if len(data) > WS_CLOSE_CODE_LEN else "")
-            self.close_info = self._close_snapshot(
-                "ws_close_frame", code=code,
-                reason=reason[:WS_REASON_MAX])
-            self.ready = False
-            self._frag_payload = b""
-            return "closed"
+        if opcode >= 0x8:
+            if opcode == WS_OP_PING:   # ping -> pong (RLock再入)
+                self._send_frame(WS_OP_PONG, data)
+                return "pong"
+            if opcode == WS_OP_CLOSE:  # close
+                code = (struct.unpack(">H", data[:WS_CLOSE_CODE_LEN])[0]
+                        if len(data) >= WS_CLOSE_CODE_LEN else None)
+                reason = (data[WS_CLOSE_CODE_LEN:].decode("utf-8", "replace")
+                          if len(data) > WS_CLOSE_CODE_LEN else "")
+                self.close_info = self._close_snapshot(
+                    "ws_close_frame", code=code,
+                    reason=reason[:WS_REASON_MAX])
+                self.ready = False
+                self._frag_payload = b""
+                return "closed"
+            # PONG・予約制御opcodeはデータとして連結しない
+            return "ignored"
         return None
 
     def _recv_slice(self, deadline, sliced):
@@ -510,7 +514,7 @@ class RealLiveClient:
                 if frame is not None:
                     fin, opcode, data = frame
                     ctrl = self._handle_control_frame(opcode, data)
-                    if ctrl == "pong":
+                    if ctrl in ("pong", "ignored"):
                         continue
                     if ctrl == "closed":
                         return None
@@ -559,8 +563,7 @@ class RealLiveClient:
     def _await_setup(self, timeout):
         self._send_frame(WS_OP_TEXT, json.dumps(self.setup).encode())
         msg = self.recv_json(timeout=timeout)
-        if msg:
-            self.note_server_message(msg)
+        # recv_json が note_server_message 済み (二重計上しない)
         if not msg or "setupComplete" not in msg:
             close = self.close_info
             self.close()

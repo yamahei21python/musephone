@@ -154,6 +154,18 @@ class TestRunPrecheck(unittest.TestCase):
         self.assertFalse(result2["ok"])
         self.assertTrue(result2["residual_nodes"])
 
+    def test_call_active_does_not_switch_profile(self):
+        deps, state, logs, resets = make_deps(call_state_val=2)
+        deps["has_sco_nodes"] = lambda sink, source: True
+        bridge = FakeBridge()
+        run_precheck(bridge, deps)
+        self.assertFalse(bridge.profile_switched)
+        self.assertIsNone(bridge.nodes)
+        result = bridge.link.ctrl[-1]
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["call_state"], 2)
+        self.assertEqual(result["card_profile"], "headset-head-unit")
+
 
 if __name__ == "__main__":
     unittest.main()

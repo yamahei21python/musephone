@@ -230,5 +230,157 @@ class TestReconnectBufferAndFlush(unittest.TestCase):
             orch.elog.close()
 
 
+class TestPreGateResetOnReconnect(unittest.TestCase):
+    def test_live_reconnect_success_resets_pre_gate_suppressed(self):
+        orch = test_call.Orchestrator(
+            dial=False, save_prefix="test-live-fix-r62-01a")
+        try:
+            orch.live_job = JOB
+            orch.dial_requested = True
+            orch.gate_released = True
+            orch._pre_gate_ai_suppressed = True
+            orch.live = FakeLive(JOB, resumption_handle="handle-r1")
+            created = []
+
+            def factory(job, resumption_handle=None):
+                c = FakeLive(job, resumption_handle)
+                created.append(c)
+                return c
+
+            with mock.patch.object(test_call, "RealLiveClient", factory):
+                orch._on_live_disconnect("recv_error: x", None)
+                self.assertTrue(wait_until(
+                    lambda: orch.live is not None
+                    and not orch.live_reconnecting))
+            self.assertEqual(len(created), 1)
+            self.assertFalse(orch._pre_gate_ai_suppressed)
+        finally:
+            orch.call_ended.set()
+            orch.elog.close()
+
+
+class TestEndingPath(unittest.TestCase):
+    def test_begin_ending_stops_keepalive(self):
+        orch = test_call.Orchestrator(
+            dial=False, save_prefix="test-live-fix-r62-03a")
+        try:
+            orch.live = FakeLive(JOB)
+            orch.gate_released = True
+            orch._last_live_audio_at = orch.now() - 1.0
+            t = threading.Thread(target=orch._live_keepalive, daemon=True)
+            t.start()
+            time.sleep(0.12)
+            orch._begin_ending()
+            t.join(1)
+            self.assertFalse(t.is_alive())
+            # 終了フラグは call_ended と別 (bridge_end待ちを潰さない)
+            self.assertFalse(orch.call_ended.is_set())
+        finally:
+            orch.call_ended.set()
+            orch.elog.close()
+
+    def test_ending_suppresses_reconnect_and_close_safe(self):
+        orch = test_call.Orchestrator(
+            dial=False, save_prefix="test-live-fix-r62-03b")
+        try:
+            orch.live_job = JOB
+            orch.dial_requested = True
+            old = FakeLive(JOB, resumption_handle="handle-e1")
+            orch.live = old
+            created = []
+
+            def factory(job, resumption_handle=None):
+                c = FakeLive(job, resumption_handle)
+                created.append(c)
+                return c
+
+            orch._begin_ending()
+            with mock.patch.object(test_call, "RealLiveClient", factory):
+                orch._on_live_disconnect("recv_error: closed", None)
+                orch._on_goaway({"timeLeft": "1s"})
+                time.sleep(0.05)
+            self.assertEqual(created, [])
+            self.assertIs(orch.live, old)
+            self.assertFalse(orch.call_ended.is_set())
+            # 終了中の live.close() 相当でも再接続しない
+            old.close()
+            self.assertEqual(created, [])
+        finally:
+            orch.call_ended.set()
+            orch.elog.close()
+
+
+class TestSilenceNudgeText(unittest.TestCase):
+    def test_nudge_text_uses_silence_nudge_after(self):
+        phone = test_call.Orchestrator(
+            dial=False, save_prefix="test-live-fix-r62-07a")
+        ext = test_call.Orchestrator(
+            dial=False, external=True,
+            save_prefix="test-live-fix-r62-07b")
+        try:
+            self.assertIn("45秒", phone._silence_nudge_text())
+            self.assertIn("60秒", ext._silence_nudge_text())
+            self.assertNotIn("45秒", ext._silence_nudge_text())
+            phone.silence.nudge_after = 12.5
+            self.assertIn("12.5秒", phone._silence_nudge_text())
+        finally:
+            phone.call_ended.set()
+            ext.call_ended.set()
+            phone.elog.close()
+            ext.elog.close()
+
+
+class TestReconnectPublishAfterFlush(unittest.TestCase):
+    def test_new_audio_buffered_until_flush_done_in_order(self):
+        orch = test_call.Orchestrator(
+            dial=False, save_prefix="test-live-fix-r62-10")
+        try:
+            orch.live_job = JOB
+            orch.dial_requested = True
+            orch.gate_released = True
+            orch.dec.decode = lambda p: p
+            orch.input_proc.gate_released = True
+            orch.input_proc.normalizer.process = lambda p: p
+            f1, f2, f3 = b"\x01" * 640, b"\x02" * 640, b"\x03" * 640
+            orch.live = FakeLive(JOB, resumption_handle="handle-o1")
+            orch._live_audio_buffer = [f1, f2]
+            created = []
+
+            def factory(job, resumption_handle=None):
+                c = FakeLive(job, resumption_handle)
+                created.append(c)
+                return c
+
+            entered = threading.Event()
+            release = threading.Event()
+
+            def blocked_sleep(_d):
+                entered.set()
+                release.wait(3)
+
+            try:
+                with mock.patch.object(
+                        test_call, "RealLiveClient", factory), \
+                        mock.patch.object(test_call.time, "sleep",
+                                          side_effect=blocked_sleep):
+                    orch._on_live_disconnect("recv_error: x", None)
+                    self.assertTrue(entered.wait(2))
+                    # flush途中は self.live を公開しない
+                    self.assertIsNone(orch.live)
+                    self.assertTrue(orch.live_reconnecting)
+                    orch._on_pi_audio(f3)
+                    self.assertEqual(orch._live_audio_buffer, [f3])
+                    release.set()
+                    self.assertTrue(wait_until(
+                        lambda: orch.live is created[0]
+                        and not orch.live_reconnecting))
+            finally:
+                release.set()
+            self.assertEqual(created[0].sent_audio, [f1, f2, f3])
+        finally:
+            orch.call_ended.set()
+            orch.elog.close()
+
+
 if __name__ == "__main__":
     unittest.main()

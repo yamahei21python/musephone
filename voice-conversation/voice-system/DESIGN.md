@@ -82,7 +82,10 @@ SQLite（WAL）。状態は `queued → claimed → done / failed / cancelled`�
 - リース期限切れは再キュー、`MAX_ATTEMPTS` 超過で failed（R2）
 - `client_job_id` で重複排除、結果 ACK は冪等（2回目は 404）
 - 結果は配信と独立に永続化し、ACK まで何度でも取り直せる（R1）
-- 認証は全エンドポイントで Bearer。`/health` と `/client` のみ例外（R3）
+- 認証は全エンドポイントで Bearer。`/health` と `/client` のみ例外（R3）。
+  ただし `/pub/*` は端末の初回配備用ブートストラップ（`setup.sh` / `relay.py` /
+  `relay-run.sh` / `client.html` の明示許可リスト）に限り**未認証で公開**する。
+  機密を含まないファイルだけを配るための例外で、それ以外の `pub/` は 404。
 
 ## §5 中継（`relay/relay.py`）
 

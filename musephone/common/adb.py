@@ -3,6 +3,7 @@
 Pi側 (bt.py / line_dial_pi.py) とCLIの両方から使う共通モジュール
 (stdlibのみ、adbコマンドのみに依存)。UI XMLの解析・検索もここに集約する。
 """
+import html
 import os
 import re
 import subprocess
@@ -131,10 +132,10 @@ def parse_nodes(xml):
         rid = re.search(r'resource-id="([^"]*)"', node)
         if b:
             nodes.append({
-                "text": t.group(1) if t else "",
-                "desc": d.group(1) if d else "",
+                "text": html.unescape(t.group(1)) if t else "",
+                "desc": html.unescape(d.group(1)) if d else "",
                 "bounds": tuple(int(v) for v in b.groups()),
-                "resource_id": rid.group(1) if rid else "",
+                "resource_id": html.unescape(rid.group(1)) if rid else "",
             })
     return nodes
 
@@ -276,12 +277,18 @@ DEVICE_DOWN = re.compile(
 # `adb shell` runs its argument through the device's sh, and `input text`
 # decodes %s as a space. Escape everything the shell or `input` treats
 # specially so a payload can never become a second command.
+# 改行/CR/Tab は input text に表現手段が無いため空白 (%s) に正規化する。
+# 空白は従来どおり %s にする (input text の %s 仕様)。
+# リテラル "%s" は input 側で空白に化けるため、% と s の間で
+# 独立した input text 呼び出しに分割して各回でリテラル入力させる
+# (分割用の ; はこちらが生成する制御区切り。ユーザー入力の ; は必ず \\ でエスケープ)。
 SHELL_SPECIAL = set("\\\"'`$&|;<>()*?[]{}~!#")
+_INPUT_TEXT_SPLIT = re.compile(r"(?<=%)(?=s)")
 
 
-def escape_input_text(text):
+def _escape_text_chunk(chunk):
     out = []
-    for ch in text:
+    for ch in chunk:
         if ch == " ":
             out.append("%s")
         elif ch in SHELL_SPECIAL:
@@ -289,6 +296,18 @@ def escape_input_text(text):
         else:
             out.append(ch)
     return "".join(out)
+
+
+def escape_input_text(text):
+    """adb shell input text の引数 (シェル断片) を作る。"""
+    text = (text.replace("\r\n", " ")
+                .replace("\r", " ")
+                .replace("\n", " ")
+                .replace("\t", " "))
+    chunks = _INPUT_TEXT_SPLIT.split(text)
+    if len(chunks) == 1:
+        return _escape_text_chunk(chunks[0])
+    return ";input text ".join(_escape_text_chunk(c) for c in chunks)
 
 
 def _stderr_str(r):

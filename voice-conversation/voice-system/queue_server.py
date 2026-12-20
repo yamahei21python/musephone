@@ -9,7 +9,10 @@ Stdlib-only HTTP service backed by SQLite. Implements:
   re-fetchable until ACKed (R1)
 - claimed jobs whose lease expires are re-queued, or failed after
   MAX_ATTEMPTS (R2)
-- Bearer-token auth on every endpoint except /health and /client (R3).
+- Bearer-token auth on every endpoint except /health, /client and the
+  read-only /pub/* allowlist (R3). /pub/* serves only the non-sensitive
+  relay bootstrap files (setup.sh, relay.py, relay-run.sh, client.html)
+  and is deliberately unauthenticated so a fresh phone can fetch them.
   Token and API-key values are never written to logs.
 - Session start/stop; stop performs the R4 queue-side sequence (cancel
   queued, flag running, refuse new jobs and token issuance; unread
@@ -38,7 +41,7 @@ import diag
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE, "queue.db")
-TOKEN_PATH = os.path.join(BASE, ".auth_token")
+TOKEN_PATH = os.environ.get("VOICE_TOKEN_FILE", os.path.join(BASE, ".auth_token"))
 GEMINI_KEY_PATH = os.path.join(BASE, ".gemini_key")
 CONFIG_PATH = os.path.join(BASE, "live_config.json")
 CLIENT_PATH = os.path.join(BASE, "client.html")
@@ -148,8 +151,18 @@ class BadBody(Exception):
 
 MAX_JSON_BODY = 1024 * 1024  # 1 MB; audio has its own larger path
 
-with open(TOKEN_PATH, "r", encoding="utf-8") as fh:
-    DEVICE_TOKEN = fh.read().strip()
+def load_device_token(path=None):
+    try:
+        with open(TOKEN_PATH if path is None else path, "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+# Empty until __main__ validates it; importing this module (tests) must not
+# raise. An empty token can never authenticate anything: _auth_ok() returns
+# False up front rather than comparing against "".
+DEVICE_TOKEN = load_device_token()
 
 
 def gemini_api_key():
@@ -379,6 +392,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _auth_ok(self):
+        if not DEVICE_TOKEN:
+            return False
         header = self.headers.get("Authorization", "")
         if not header.startswith("Bearer "):
             return False
@@ -475,6 +490,10 @@ class Handler(BaseHTTPRequestHandler):
         if method == "POST" and path != "/voice/utterance":
             self._prime_body()
         if not self._auth_ok():
+            # Close rather than risk an unread body (e.g. /voice/utterance,
+            # which is excluded from priming) desyncing the next keep-alive
+            # request on this connection.
+            self.close_connection = True
             return self._send(401, {"error": "unauthorized"})
 
         if method == "POST" and path == "/diag":
@@ -689,20 +708,32 @@ class Handler(BaseHTTPRequestHandler):
                         return self._send(409, {"error": f"cannot complete from state {row['state']}"})
                     data = self._body()
                     result_id = uuid.uuid4().hex[:16]
-                    conn.execute(
-                        "UPDATE jobs SET state='done', result=?, result_id=?, result_read=0, updated_at=? WHERE id=?",
+                    # Atomic transition: only one concurrent complete/fail
+                    # can win from state='claimed'; the loser gets 409.
+                    cur = conn.execute(
+                        "UPDATE jobs SET state='done', result=?, result_id=?, result_read=0, updated_at=? WHERE id=? AND state='claimed'",
                         (json.dumps(data.get("result", {}), ensure_ascii=False), result_id, now, job_id),
                     )
                     conn.commit()
+                    if cur.rowcount == 0:
+                        latest = conn.execute(
+                            "SELECT state FROM jobs WHERE id=?", (job_id,)).fetchone()
+                        state = latest["state"] if latest else "gone"
+                        return self._send(409, {"error": f"cannot complete from state {state}"})
                 elif action == "fail":
                     if row["state"] != "claimed":
                         return self._send(409, {"error": f"cannot fail from state {row['state']}"})
                     data = self._body()
-                    conn.execute(
-                        "UPDATE jobs SET state='failed', error=?, updated_at=? WHERE id=?",
+                    cur = conn.execute(
+                        "UPDATE jobs SET state='failed', error=?, updated_at=? WHERE id=? AND state='claimed'",
                         (str(data.get("error", "failed"))[:500], now, job_id),
                     )
                     conn.commit()
+                    if cur.rowcount == 0:
+                        latest = conn.execute(
+                            "SELECT state FROM jobs WHERE id=?", (job_id,)).fetchone()
+                        state = latest["state"] if latest else "gone"
+                        return self._send(409, {"error": f"cannot fail from state {state}"})
                 elif action == "cancel":
                     if row["state"] == "queued":
                         conn.execute(
@@ -772,6 +803,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    if not DEVICE_TOKEN:
+        raise SystemExit(f"device token is empty or missing: {TOKEN_PATH}")
     init_db()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"voice backend listening on {HOST}:{PORT}", flush=True)

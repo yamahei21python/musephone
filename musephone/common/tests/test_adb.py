@@ -176,5 +176,52 @@ class ResolveAdbTest(unittest.TestCase):
                 "adb")
 
 
+class ParseNodesUnescapeTest(unittest.TestCase):
+    def test_attributes_are_html_unescaped(self):
+        xml = (
+            '<node text="A &amp; B &#x30; &lt;x&gt;" '
+            'content-desc="&quot;q&quot; &amp; d" '
+            'bounds="[1,2][3,4]" resource-id="id&amp;1" />'
+        )
+        nodes = adb.parse_nodes(xml)
+        self.assertEqual(len(nodes), 1)
+        self.assertEqual(nodes[0], {
+            "text": "A & B 0 <x>",
+            "desc": '"q" & d',
+            "bounds": (1, 2, 3, 4),
+            "resource_id": "id&1",
+        })
+
+
+class EscapeInputTextSafetyTest(unittest.TestCase):
+    def test_newline_cr_tab_normalized_to_space(self):
+        self.assertEqual(adb.escape_input_text("a\nb"), "a%sb")
+        self.assertEqual(adb.escape_input_text("a\rb"), "a%sb")
+        self.assertEqual(adb.escape_input_text("a\r\nb"), "a%sb")
+        self.assertEqual(adb.escape_input_text("a\tb"), "a%sb")
+        self.assertEqual(adb.escape_input_text("line1\nline2"),
+                         "line1%sline2")
+
+    def test_control_chars_and_shell_chars_do_not_split_commands(self):
+        out = adb.escape_input_text("x\nreboot;halt\r\t$(id)")
+        for ch in ("\n", "\r", "\t"):
+            self.assertNotIn(ch, out)
+        self.assertIn("\\;", out)
+        self.assertNotIn("$(", out)
+        self.assertEqual(out, "x%sreboot\\;halt%s%s\\$\\(id\\)")
+
+    def test_percent_and_literal_percent_s(self):
+        self.assertEqual(adb.escape_input_text("%"), "%")
+        self.assertEqual(adb.escape_input_text("100%"), "100%")
+        self.assertEqual(adb.escape_input_text("50% off"), "50%%soff")
+        # リテラル %s は % と s を別呼び出しに分割 (input text の %s 仕様対策)
+        self.assertEqual(adb.escape_input_text("%s"), "%;input text s")
+        self.assertEqual(adb.escape_input_text("a%s%sb"),
+                         "a%;input text s%;input text sb")
+        self.assertEqual(adb.escape_input_text("100%%s"),
+                         "100%%;input text s")
+        self.assertNotIn("\n", adb.escape_input_text("a%\ns\nb"))
+
+
 if __name__ == "__main__":
     unittest.main()

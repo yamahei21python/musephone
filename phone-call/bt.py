@@ -525,6 +525,9 @@ class BtmonCapture:
                             f"{os.getuid()}:{os.getgid()}",
                             self.btsnoop_path],
                            capture_output=True, timeout=10)
+        except (OSError, subprocess.SubprocessError) as e:
+            _log("btmon chown error", e)
+        try:
             stats["bytes"] = os.path.getsize(self.btsnoop_path)
         except OSError:
             pass

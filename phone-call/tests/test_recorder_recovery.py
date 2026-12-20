@@ -29,6 +29,20 @@ class FakeProc:
         pass
 
 
+class FakePlayStdin:
+    def write(self, data):
+        raise BrokenPipeError("gone")
+
+    def flush(self):
+        pass
+
+
+class FakePlayProc:
+    def __init__(self):
+        self.stdin = FakePlayStdin()
+        self.stderr = []
+
+
 def read_events(b):
     out = []
     with open(b.elog.path, encoding="utf-8") as f:
@@ -137,6 +151,76 @@ class TestRecorderRecovery(unittest.TestCase):
                 b._on_recorder_eof(proc)
                 start.assert_called_once_with("sco-src")
             self.assertTrue(any(e["kind"] == "send_recorder_eof_error"
+                                for e in b.pi_errors))
+
+    def test_restart_failure_clears_source_and_notifies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            b = self._bridge(tmp)
+            proc = FakeProc()
+            b.rec_proc = proc
+            b.rec_source = "sco-src"
+            with mock.patch.object(b, "start_recorder",
+                                   side_effect=OSError("boom")), \
+                    mock.patch.object(pi_bridge.time, "sleep"):
+                b._on_recorder_eof(proc)
+            self.assertIsNone(b.rec_source)
+            self.assertIsNone(b.rec_proc)
+            self.assertIn({"event": "recorder_failed",
+                           "source": "sco-src",
+                           "reason": "restart_failed"}, b.link.ctrl)
+            events = [e["event"] for e in read_events(b)]
+            self.assertIn("recorder_failed", events)
+
+    def test_restart_rechecks_source_before_later_attempts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            b = self._bridge(tmp)
+            proc = FakeProc()
+            b.rec_proc = proc
+            b.rec_source = "sco-src"
+            calls = []
+
+            def fake_start(src):
+                calls.append(src)
+                b.rec_source = None  # 再起動中に停止が割り込んだ相当
+                raise OSError("boom")
+
+            with mock.patch.object(b, "start_recorder",
+                                   side_effect=fake_start), \
+                    mock.patch.object(pi_bridge.time, "sleep") as sleep:
+                b._on_recorder_eof(proc)
+            self.assertEqual(calls, ["sco-src"])
+            self.assertEqual(sleep.call_count, 1)
+            events = [e["event"] for e in read_events(b)]
+            self.assertNotIn("recorder_failed", events)
+
+    def test_liveness_requires_live_procs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            b = self._bridge(tmp)
+            b.rec_source = "sco-src"
+            b.play_sink = "sco-sink"
+            b.rec_proc = FakeProc()
+            b.play_proc = FakeProc()
+            self.assertTrue(b._have_fresh_nodes("sco-sink", "sco-src"))
+            b.rec_proc = None
+            self.assertFalse(b._have_fresh_nodes("sco-sink", "sco-src"))
+            b.rec_proc = FakeProc()
+            b.play_proc = None
+            self.assertFalse(b._have_fresh_nodes("sco-sink", "sco-src"))
+
+    def test_player_write_error_clears_and_notifies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            b = self._bridge(tmp)
+            proc = FakePlayProc()
+            b.play_proc = proc
+            b.play_sink = "sco-sink"
+            b._play_loop(proc)
+            self.assertIsNone(b.play_proc)
+            self.assertIsNone(b.play_sink)
+            self.assertIn({"event": "player_eof", "sink": "sco-sink"},
+                          b.link.ctrl)
+            events = [e["event"] for e in read_events(b)]
+            self.assertIn("player_eof", events)
+            self.assertTrue(any(e["kind"] == "player_write_error"
                                 for e in b.pi_errors))
 
 

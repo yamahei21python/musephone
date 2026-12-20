@@ -12,6 +12,8 @@ import time
 MAGIC = b"MP"
 VERSION = 1
 TYPE_AUDIO = 1
+# TYPE_BYE は audio_relay 側で切断通知として扱う。FrameChannel.recv_loop は
+# ディスパッチせず無視する (on_audio/on_ctrl を呼ばない)。
 TYPE_BYE = 3
 TYPE_CTRL = 10
 HEADER = struct.Struct("!2sBBII")
@@ -45,16 +47,17 @@ class FrameChannel:
         self.send_lock = threading.Lock()
         self.sent_bytes = 0
         self.recv_bytes = 0
-        self.last_seq = None  # 直近に unpack したフレームの seq
+        # 直近に受信した TYPE_AUDIO フレームの seq (ctrl/bye では更新しない)
+        self.last_seq = None
 
     def _ts(self):
         return int((time.monotonic() - self.t0) * 1000)
 
     def send(self, ftype, payload):
-        """1フレーム送信。seq単調増、send_lockで直列化。"""
-        ts = self._ts()
-        frame = pack_frame(self.seq, ts, payload, ftype)
+        """1フレーム送信。seq採番〜フレーム生成〜sendallをsend_lockで直列化。"""
         with self.send_lock:
+            ts = self._ts()
+            frame = pack_frame(self.seq, ts, payload, ftype)
             self.sock.sendall(LEN.pack(len(frame)) + frame)
             self.sent_bytes += LEN.size + len(frame)
             self.seq += 1
@@ -64,37 +67,59 @@ class FrameChannel:
         self.send(TYPE_CTRL, json.dumps(obj).encode())
 
     def send_batch(self, ftype, payloads):
-        """複数フレームを1回のsendallにまとめる。tsはフレーム毎に現時刻。"""
-        blob = b""
-        for payload in payloads:
-            ts = self._ts()
-            frame = pack_frame(self.seq, ts, payload, ftype)
-            blob += LEN.pack(len(frame)) + frame
-            self.seq += 1
+        """複数フレームを1回のsendallにまとめる。tsはフレーム毎に現時刻。
+
+        seq採番〜フレーム生成〜sendallをsend_lock内で行い、send() と直列化する。
+        """
         with self.send_lock:
+            blob = b""
+            for payload in payloads:
+                ts = self._ts()
+                frame = pack_frame(self.seq, ts, payload, ftype)
+                blob += LEN.pack(len(frame)) + frame
+                self.seq += 1
             self.sock.sendall(blob)
             self.sent_bytes += len(blob)
 
     def recv_loop(self, on_audio, on_ctrl, on_close=None):
         """フレーム境界を読み、音声はpayload、ctrlはdictでコールバック。
 
-        切断で on_close を呼んで return。不正フレームはスキップ。
+        切断 (EOF/OSError) で on_close を1回呼んで return。
+        不正フレームはスキップ。TYPE_BYE は無視 (コールバックしない)。
         """
         buf = b""
+        closed = False
+
+        def close_once():
+            nonlocal closed
+            if not closed:
+                closed = True
+                if on_close:
+                    on_close()
+
+        def read_more():
+            try:
+                return self.sock.recv(65536)
+            except OSError:
+                close_once()
+                return None
+
         while True:
             while len(buf) < LEN.size:
-                chunk = self.sock.recv(65536)
+                chunk = read_more()
+                if chunk is None:
+                    return
                 if not chunk:
-                    if on_close:
-                        on_close()
+                    close_once()
                     return
                 buf += chunk
             (flen,) = LEN.unpack(buf[:LEN.size])
             while len(buf) < LEN.size + flen:
-                chunk = self.sock.recv(65536)
+                chunk = read_more()
+                if chunk is None:
+                    return
                 if not chunk:
-                    if on_close:
-                        on_close()
+                    close_once()
                     return
                 buf += chunk
             data, buf = buf[LEN.size:LEN.size + flen], buf[LEN.size + flen:]
@@ -112,3 +137,4 @@ class FrameChannel:
                 except (ValueError, UnicodeDecodeError):
                     continue
                 on_ctrl(obj)
+            # TYPE_BYE / 未知タイプは無視 (挙動維持)

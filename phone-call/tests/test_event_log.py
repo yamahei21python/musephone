@@ -18,6 +18,34 @@ class TestEventLog(unittest.TestCase):
         self.assertNotIn("09012345678", out["msg"])
         self.assertEqual(out["n"], 3)
 
+    def test_sanitize_separated_and_international_phone(self):
+        for raw in ("090-1234-5678", "090 1234 5678",
+                    "(090) 1234-5678", "+81 90-1234-5678",
+                    "+819012345678", "03-1234-5678"):
+            out = sanitize({"msg": f"tel {raw} end"})
+            self.assertEqual(out["msg"], "tel ***5678 end", raw)
+
+    def test_sanitize_secret_keys_normalized(self):
+        data = {
+            "X-Auth-Token": "a", "Cookie": "c", "Set-Cookie": "s",
+            "passwd": "p", "Authorization": "Bearer x",
+            "session_id": "sid", "sessionId": "sid2",
+            "apiKey": "k", "PASSWORD": "pw", "note": "ok",
+        }
+        out = sanitize(data)
+        self.assertEqual(out, {"note": "ok"})
+
+    def test_sanitize_nested_and_list(self):
+        data = {"outer": [
+            {"password": "x", "msg": "call 090-1234-5678"},
+            {"nested": {"cookie": "c", "keep": "v"}},
+        ]}
+        out = sanitize(data)
+        self.assertEqual(out, {"outer": [
+            {"msg": "call ***5678"},
+            {"nested": {"keep": "v"}},
+        ]})
+
     def test_jsonl_and_rotation(self):
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "ev.jsonl")

@@ -3,7 +3,8 @@ import unittest
 import helpers  # noqa: F401
 import gemini_live
 import store_call
-from conversation_control import (GreetingFallbackMonitor, NarrationFilter,
+from conversation_control import (ConversationStageTracker,
+                                  GreetingFallbackMonitor, NarrationFilter,
                                   classify_turn_text)
 from jobs import JobQueue
 
@@ -83,6 +84,17 @@ class TestNarrationFilter(unittest.TestCase):
         self.assertEqual(f.feed_audio(self.PCM, now=1.1), [self.PCM])
 
 
+class TestStageTrackerDocStages(unittest.TestCase):
+    def test_purpose_to_answer_without_awaiting_answer(self):
+        t = ConversationStageTracker()
+        t.feed("user", "サンプル薬局中央店です", 1.0)
+        t.feed("ai", "在庫と値段を確認させてください", 2.0)
+        t.feed("user", "120錠はありません", 3.0)
+        stages = [stage for _t, stage in t.transitions]
+        self.assertEqual(stages, ["greeting", "purpose", "answer"])
+        self.assertNotIn("awaiting_answer", stages)
+
+
 class TestGreetingFallback(unittest.TestCase):
     def test_fires_after_gate_and_silence(self):
         m = GreetingFallbackMonitor()
@@ -114,6 +126,14 @@ class TestScriptPromptAndVocabulary(unittest.TestCase):
         for term in ("サンプル薬局中央店", "サンプル",
                      "サンプル錠剤", "サンプル", "120錠"):
             self.assertIn(term, vocab)
+
+    def test_extract_vocabulary_store_fragments(self):
+        # docstring記載の断片 (カタカナ語幹・漢字+店) と一致する
+        vocab = gemini_live.extract_vocabulary(JOB)
+        self.assertEqual(
+            vocab,
+            ["サンプル薬局中央店", "サンプル", "薬局中央店",
+             "サンプル薬局中央", "サンプル錠剤", "120錠"])
 
     def test_prompt_has_script_and_vocab(self):
         p = gemini_live.build_system_prompt(JOB)

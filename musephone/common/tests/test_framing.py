@@ -1,5 +1,7 @@
 """framing フレームプロトコル / FrameChannel のテスト (fake socket のみ)。"""
 import json
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -363,6 +365,153 @@ class FrameChannelRecvTest(unittest.TestCase):
         self.assertEqual(ctrl, [])
         self.assertEqual(closed, [1])
         self.assertEqual(ch.recv_bytes, len(raw))
+
+
+class FrameChannelConcurrencyTest(unittest.TestCase):
+    def _blocking_socket(self):
+        entered = threading.Event()
+        release = threading.Event()
+        sock = FakeSocket()
+        orig_sendall = sock.sendall
+        calls = []
+
+        def sendall(data):
+            calls.append(data)
+            if len(calls) == 1:
+                entered.set()
+                self.assertTrue(release.wait(2))
+            orig_sendall(data)
+
+        sock.sendall = sendall
+        return sock, entered, release
+
+    def test_concurrent_send_serializes_seq_and_frame_generation(self):
+        sock, entered, release = self._blocking_socket()
+        ch = framing.FrameChannel(sock, t0=0.0)
+        packed = []
+        orig_pack = framing.pack_frame
+
+        def counting_pack(seq, *a, **kw):
+            packed.append(seq)
+            return orig_pack(seq, *a, **kw)
+
+        errors = []
+
+        def worker(payload):
+            try:
+                ch.send(framing.TYPE_AUDIO, payload)
+            except Exception as e:  # pragma: no cover
+                errors.append(e)
+
+        with mock.patch.object(framing, "pack_frame", counting_pack):
+            with mock.patch.object(framing.time, "monotonic", return_value=1.0):
+                t1 = threading.Thread(target=worker, args=(b"a",))
+                t1.start()
+                self.assertTrue(entered.wait(2))
+                t2 = threading.Thread(target=worker, args=(b"b",))
+                t2.start()
+                time.sleep(0.05)
+                # 1本目がsendall中は2本目はseq採番/フレーム生成に入らない
+                self.assertEqual(len(packed), 1)
+                release.set()
+                t1.join(2)
+                t2.join(2)
+        self.assertEqual(errors, [])
+        self.assertEqual(sorted(packed), [0, 1])
+        self.assertEqual(ch.seq, 2)
+        self.assertEqual(len(sock.sent), 2)
+        frames = []
+        for blob in sock.sent:
+            frame, rest = _take_wire_frame(blob)
+            self.assertEqual(rest, b"")
+            frames.append(framing.unpack_frame(frame))
+        self.assertEqual(sorted(f[1] for f in frames), [0, 1])
+        self.assertEqual([f[3] for f in frames], [b"a", b"b"])
+
+    def test_concurrent_send_batch_serialized_with_send(self):
+        sock, entered, release = self._blocking_socket()
+        ch = framing.FrameChannel(sock, t0=0.0)
+        packed = []
+        orig_pack = framing.pack_frame
+
+        def counting_pack(seq, *a, **kw):
+            packed.append(seq)
+            return orig_pack(seq, *a, **kw)
+
+        errors = []
+
+        def worker(fn, *args):
+            try:
+                fn(*args)
+            except Exception as e:  # pragma: no cover
+                errors.append(e)
+
+        with mock.patch.object(framing, "pack_frame", counting_pack):
+            with mock.patch.object(framing.time, "monotonic", return_value=1.0):
+                t1 = threading.Thread(
+                    target=worker, args=(ch.send, framing.TYPE_AUDIO, b"0"))
+                t1.start()
+                self.assertTrue(entered.wait(2))
+                t2 = threading.Thread(
+                    target=worker,
+                    args=(ch.send_batch, framing.TYPE_AUDIO, [b"1", b"2"]))
+                t2.start()
+                time.sleep(0.05)
+                self.assertEqual(len(packed), 1)
+                release.set()
+                t1.join(2)
+                t2.join(2)
+        self.assertEqual(errors, [])
+        self.assertEqual(sorted(packed), [0, 1, 2])
+        self.assertEqual(ch.seq, 3)
+        self.assertEqual(ch.sent_bytes, sum(len(b) for b in sock.sent))
+        seqs = []
+        for blob in sock.sent:
+            blob = blob
+            while blob:
+                frame, blob = _take_wire_frame(blob)
+                seqs.append(framing.unpack_frame(frame)[1])
+        self.assertEqual(sorted(seqs), [0, 1, 2])
+
+
+class RecvErrorTest(unittest.TestCase):
+    class ErrorSocket:
+        def __init__(self, chunks=(), exc=OSError("boom")):
+            self.chunks = list(chunks)
+            self.exc = exc
+
+        def recv(self, n):
+            if self.chunks:
+                return self.chunks.pop(0)
+            raise self.exc
+
+    def test_recv_oserror_calls_on_close_once_and_returns(self):
+        for exc in (OSError("boom"), TimeoutError("timeout")):
+            with self.subTest(exc=type(exc).__name__):
+                closed = []
+                ch = framing.FrameChannel(self.ErrorSocket(exc=exc), t0=0.0)
+                ch.recv_loop(lambda p: None, lambda o: None,
+                             lambda: closed.append(1))
+                self.assertEqual(closed, [1])
+
+    def test_recv_oserror_after_audio_frame_still_closes_once(self):
+        frame = framing.pack_frame(4, 0, b"a", framing.TYPE_AUDIO)
+        audio, closed = [], []
+        ch = framing.FrameChannel(
+            self.ErrorSocket([_wire(frame)]), t0=0.0)
+        ch.recv_loop(audio.append, lambda o: None, lambda: closed.append(1))
+        self.assertEqual(audio, [b"a"])
+        self.assertEqual(closed, [1])
+        self.assertEqual(ch.last_seq, 4)
+
+    def test_type_bye_ignored_and_last_seq_only_audio(self):
+        raw = (_wire(framing.pack_frame(4, 0, b"a", framing.TYPE_AUDIO))
+               + _wire(framing.pack_frame(9, 0, b"", framing.TYPE_BYE)))
+        ch, audio, ctrl, closed = _drain([raw])
+        self.assertEqual(audio, [b"a"])
+        self.assertEqual(ctrl, [])
+        self.assertEqual(closed, [1])
+        self.assertEqual(ch.last_seq, 4)
 
 
 if __name__ == "__main__":

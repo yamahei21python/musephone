@@ -268,8 +268,10 @@ class Bridge:
     def on_ctrl(self, obj):
         cmd = obj.get("cmd")
         if cmd == "auth":
-            ok = bool(self.token) and hmac.compare_digest(
-                str(obj.get("token", "")), self.token)
+            # bytes比較: 非ASCII token の str compare_digest は TypeError
+            supplied = str(obj.get("token", "")).encode("utf-8", "replace")
+            expected = str(self.token or "").encode("utf-8")
+            ok = bool(self.token) and hmac.compare_digest(supplied, expected)
             self.authed = ok
             log("auth", "ok" if ok else "FAILED")
             self.link.send_ctrl({"event": "auth_result", "ok": ok})
@@ -457,6 +459,22 @@ class Bridge:
                 self.elog.emit("recorder_restarted", {"source": source})
                 log("recorder restarted", source)
                 return
+            # 再起動失敗確定: source を手放し、停止/失敗を通知
+            if self.rec_source == source:
+                self.rec_source = None
+            try:
+                self.elog.emit("recorder_failed",
+                               {"source": source, "reason": "restart_failed"})
+            except Exception as e:
+                log("emit recorder_failed error", e)
+                self._err("emit_recorder_failed_error", e)
+            try:
+                self.link.send_ctrl({"event": "recorder_failed",
+                                     "source": source,
+                                     "reason": "restart_failed"})
+            except Exception as e:
+                log("send recorder_failed error", e)
+                self._err("send_recorder_failed_error", e)
 
     def start_player(self, sink):
         cmd = ["pw-play", *PW_BASE_ARGS, "--latency", "100ms",
@@ -499,7 +517,7 @@ class Bridge:
                 proc.stdin.write(pcm)
                 proc.stdin.flush()
             except Exception as e:
-                log("player write error", e)
+                self._on_player_error(proc, e)
                 return
             next_t += FRAME_DURATION_S
             delay = next_t - time.monotonic()
@@ -508,12 +526,41 @@ class Bridge:
             elif delay < -0.5:
                 next_t = time.monotonic()
 
+    def _on_player_error(self, proc, err):
+        """再生プロセス書き込み失敗を通知し、次回syncで再起動できるようクリア。
+
+        recorder の _on_recorder_eof と同様に sink/proc を手放し
+        player_eof を elog と ctrl で通知する。
+        """
+        log("player write error", err)
+        self._err("player_write_error", err)
+        if self.stop or self.play_proc is not proc:
+            return
+        sink = self.play_sink
+        self.play_proc = None
+        self.play_sink = None
+        if sink is None:
+            return
+        try:
+            self.elog.emit("player_eof", {"sink": sink})
+        except Exception as e:
+            log("emit player_eof error", e)
+            self._err("emit_player_eof_error", e)
+        try:
+            self.link.send_ctrl({"event": "player_eof", "sink": sink})
+        except Exception as e:
+            log("send player_eof error", e)
+            self._err("send_player_eof_error", e)
+
     def _stop_audio(self, kind):
-        proc = self.rec_proc if kind == "rec" else self.play_proc
         if kind == "rec":
-            self.rec_proc = None
-            self.rec_source = None
+            # _on_recorder_eof の再起動ループと排他 (start直前の再確認を保証)
+            with self._rec_restart_lock:
+                proc = self.rec_proc
+                self.rec_proc = None
+                self.rec_source = None
         else:
+            proc = self.play_proc
             self.play_proc = None
             self.play_sink = None
         if proc:
@@ -536,6 +583,14 @@ class Bridge:
             self.timing.mark(f"{label}_started", self.now())
             self.elog.emit(f"{label}_started", {key: node})
             self.link.send_ctrl({"event": f"{label}_started", key: node})
+
+    def _have_fresh_nodes(self, sink, source):
+        """発信後にrecorder/playerがそのノードで稼働中か (プロセス生存も確認)。"""
+        return bool(sink and source
+                    and self.rec_proc is not None
+                    and self.play_proc is not None
+                    and self.play_sink == sink
+                    and self.rec_source == source)
 
     def _sync_audio(self, sink, source):
         """ノード出現/消滅/交替にrecorder/playerを追随させる。
@@ -689,9 +744,7 @@ class Bridge:
                     last_state = state
                 # ノード存在だけでは満足しない: 発信後にrecorder/playerが
                 # そのノードで起動していること (残存ノード対策)
-                have_fresh = bool(sink and source
-                                  and self.play_sink == sink
-                                  and self.rec_source == source)
+                have_fresh = self._have_fresh_nodes(sink, source)
                 if volume_control_should_run(
                         self.dialed,
                         _android.CALL_STATE_OFFHOOK if self.external else state,
@@ -720,46 +773,59 @@ class Bridge:
                         "play_queue_max": self.play_queue_max})
                 time.sleep(0.1)
         finally:
-            self._poll_stop.set()
-            try:
-                self.elog.emit("service_states",
-                               {"when": "session_end",
-                                "states": self.sampler.service_snapshot(
-                                    "session_end")})
-            except Exception:
-                pass
-            self.ensure_hangup()
-            # 一連の動作はホーム画面で終わる (本人恒常指示)。
-            # 通話終了後・dry-run終了後・異常終了時も必ず戻す。
-            go_home()
-            self.elog.emit("go_home", {"when": "session_end"})
-            log("bridge ending, stats:", self.stats)
-            self._call_end_snapshot_async("session_end")
-            pi_metrics = self.pi_metrics()
-            self.elog.emit("session_end", {"stats": self.stats,
-                                           "dialed": self.dialed,
-                                           "pi_metrics": pi_metrics})
-            try:
-                self.link.send_ctrl({"event": "bridge_end",
-                                     "stats": self.stats,
-                                     "pi_metrics": pi_metrics})
-            except Exception:
-                pass
-            time.sleep(0.5)
+            self._cleanup()
+
+    def _cleanup(self):
+        self._poll_stop.set()
+        try:
+            self.elog.emit("service_states",
+                           {"when": "session_end",
+                            "states": self.sampler.service_snapshot(
+                                "session_end")})
+        except Exception:
+            pass
+        self.ensure_hangup()
+        # 一連の動作はホーム画面で終わる (本人恒常指示)。
+        # 通話終了後・dry-run終了後・異常終了時も必ず戻す。
+        go_home()
+        self.elog.emit("go_home", {"when": "session_end"})
+        log("bridge ending, stats:", self.stats)
+        self._call_end_snapshot_async("session_end")
+        pi_metrics = self.pi_metrics()
+        self.elog.emit("session_end", {"stats": self.stats,
+                                       "dialed": self.dialed,
+                                       "pi_metrics": pi_metrics})
+        try:
+            self.link.send_ctrl({"event": "bridge_end",
+                                 "stats": self.stats,
+                                 "pi_metrics": pi_metrics})
+        except Exception:
+            pass
+        time.sleep(0.5)
+        # btmon停止失敗でも後続のプロセス/ファイル/ソケットの
+        # クリーンアップは必ず走らせる。
+        try:
             if self.btmon is not None:
                 btmon_stats = self.btmon.stop()
                 self.elog.emit("btmon_capture", btmon_stats)
-            self._stop_audio("rec")
-            self._stop_audio("play")
-            for f in (self.user_raw, self.ai_raw):
-                try:
-                    f.close()
-                except Exception:
-                    pass
+        except Exception as e:
+            self._err("btmon_stop_error", e)
+        self._stop_audio("rec")
+        self._stop_audio("play")
+        for c in (self.enc, self.dec):
             try:
-                self.link.sock.close()
+                c.close()
             except Exception:
                 pass
+        for f in (self.user_raw, self.ai_raw):
+            try:
+                f.close()
+            except Exception:
+                pass
+        try:
+            self.link.sock.close()
+        except Exception:
+            pass
 
 
 def load_token():

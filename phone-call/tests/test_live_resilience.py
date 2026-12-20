@@ -310,6 +310,76 @@ class TestGoAwayReconnect(unittest.TestCase):
             close_orch(orch)
 
 
+    def test_disconnect_during_goaway_does_not_start_normal(self):
+        orch = test_call.Orchestrator(
+            dial=False, save_prefix="test-goaway-e")
+        try:
+            orch.live_job = JOB
+            orch.dial_requested = True
+            gate = threading.Event()
+
+            class SlowLive(FakeLive):
+                def connect(self, timeout=20):
+                    gate.wait(2)
+                    return {"setupComplete": {}}
+
+            old = FakeLive(resumption_handle="handle-b5")
+            orch.live = old
+            created = []
+
+            def factory(job, resumption_handle=None):
+                c = SlowLive(job, resumption_handle)
+                created.append(c)
+                return c
+
+            with mock.patch.object(test_call, "RealLiveClient", factory):
+                orch._on_goaway({"timeLeft": "5s"})
+                self.assertTrue(wait_until(lambda: len(created) == 1))
+                # goAway先回り再接続中に旧セッションが切断しても
+                # 通常再接続を重ねて live_reconnects を枯渇させない
+                orch._on_live_disconnect("recv_error: old died", None)
+                time.sleep(0.05)
+                self.assertEqual(orch.live_reconnects, 1)
+                self.assertIs(orch.live, old)
+                self.assertFalse(orch.call_ended.is_set())
+                self.assertEqual(len(created), 1)
+                gate.set()
+                self.assertTrue(wait_until(
+                    lambda: orch.live is created[0]
+                    and not orch._goaway_reconnecting))
+            self.assertIs(orch.live, created[0])
+            self.assertEqual(orch.live_reconnects, 1)
+            self.assertFalse(orch.call_ended.is_set())
+            self.assertEqual(orch.live_disconnects, [])
+            self.assertEqual(created[0].sent_turns, [])
+        finally:
+            close_orch(orch)
+
+    def test_goaway_success_resets_pre_gate_suppression(self):
+        orch = test_call.Orchestrator(
+            dial=False, save_prefix="test-goaway-f")
+        try:
+            orch.live_job = JOB
+            orch.dial_requested = True
+            orch._pre_gate_ai_suppressed = True
+            old = FakeLive(resumption_handle="handle-b6")
+            orch.live = old
+            created = []
+
+            def factory(job, resumption_handle=None):
+                c = FakeLive(job, resumption_handle)
+                created.append(c)
+                return c
+
+            with mock.patch.object(test_call, "RealLiveClient", factory):
+                orch._on_goaway({"timeLeft": "5s"})
+                self.assertTrue(wait_until(
+                    lambda: bool(created) and orch.live is created[0]))
+            self.assertFalse(orch._pre_gate_ai_suppressed)
+        finally:
+            close_orch(orch)
+
+
 class TestInstrumentation(unittest.TestCase):
     def test_send_client_turn_emits_client_turn_without_body(self):
         orch = test_call.Orchestrator(

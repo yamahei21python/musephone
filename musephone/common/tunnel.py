@@ -53,8 +53,13 @@ def proxy_endpoint(proxy_port=None, *, error_cls=RuntimeError,
         if bad_host_msg is not None:
             raise error_cls(bad_host_msg)
         raise error_cls(f"HTTPS_PROXY のURLにホスト名がない: {url!r}")
-    port = proxy_port if proxy_port is not None else (
-        u.port or DEFAULT_PROXY_PORT)
+    if proxy_port is not None:
+        port = proxy_port
+    else:
+        try:
+            port = u.port or DEFAULT_PROXY_PORT
+        except ValueError as e:
+            raise error_cls(f"HTTPS_PROXY のポートが不正: {url!r}") from e
     auth = ""
     if u.username:
         user, password = u.username, u.password or ""
@@ -69,7 +74,11 @@ def proxy_endpoint(proxy_port=None, *, error_cls=RuntimeError,
 def connect_direct(host=PI_HOST, port=19001, timeout=30):
     """プロキシCONNECT経由で host:port へTCP接続し socket を返す。"""
     u = _proxy_url()
-    proxy_port = u.port or DEFAULT_PROXY_PORT
+    try:
+        proxy_port = u.port or DEFAULT_PROXY_PORT
+    except ValueError as e:
+        raise RuntimeError(
+            f"HTTPS_PROXY のポートが不正: {u.geturl()!r}") from e
     s = socket.create_connection((u.hostname, proxy_port), timeout=timeout)
     lines = [f"CONNECT {host}:{port} HTTP/1.1", f"Host: {host}:{port}"]
     if u.username:
@@ -77,14 +86,17 @@ def connect_direct(host=PI_HOST, port=19001, timeout=30):
             f"{urllib.parse.unquote(u.username)}:"
             f"{urllib.parse.unquote(u.password or '')}".encode()).decode()
         lines.append(f"Proxy-Authorization: Basic {cred}")
-    s.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
-    buf = b""
-    while b"\r\n\r\n" not in buf:
-        chunk = s.recv(4096)
-        if not chunk:
-            s.close()
-            raise ConnectionError("proxy closed during CONNECT")
-        buf += chunk
+    try:
+        s.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = s.recv(4096)
+            if not chunk:
+                raise ConnectionError("proxy closed during CONNECT")
+            buf += chunk
+    except OSError:
+        s.close()
+        raise
     status = buf.split(b"\r\n", 1)[0]
     if b" 200" not in status:
         s.close()
@@ -140,6 +152,10 @@ def open_tunnel(target_host, target_port, *, proxy_port=None,
     forwarder 向け既定値: proxy_endpoint 例外は SystemExit、early data は
     先頭バイトとして返す (rest)、keepalive あり。nodelay=True で
     TCP_NODELAY を有効化。
+
+    proxy_endpoint に unquote=False を渡すのは、forwarder の既存送信バイト
+    (URLパーセントエンコード済みの認証情報をそのまま使う) を変えないため。
+    connect_direct 側は unquote=True でデコードする非対称だが意図的。
     """
     phost, pport, auth = proxy_endpoint(
         proxy_port=proxy_port, error_cls=proxy_error_cls,
@@ -152,15 +168,19 @@ def open_tunnel(target_host, target_port, *, proxy_port=None,
         + (f"{auth}\r\n" if auth else "")
         + "Proxy-Connection: keep-alive\r\n\r\n"
     )
-    s.sendall(req.encode())
-    # Read response headers (byte by byte is slow; read until CRLFCRLF)
-    buf = b""
-    while b"\r\n\r\n" not in buf:
-        chunk = s.recv(4096)
-        if not chunk:
-            s.close()
-            raise ConnectionError("proxy closed connection during CONNECT")
-        buf += chunk
+    try:
+        s.sendall(req.encode())
+        # Read response headers (byte by byte is slow; read until CRLFCRLF)
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = s.recv(4096)
+            if not chunk:
+                raise ConnectionError(
+                    "proxy closed connection during CONNECT")
+            buf += chunk
+    except OSError:
+        s.close()
+        raise
     head, _, rest = buf.partition(b"\r\n\r\n")
     status_line = head.split(b"\r\n", 1)[0].decode(errors="replace")
     if " 200 " not in f"{status_line} ":

@@ -110,6 +110,12 @@ def main(argv=None, control=None, get_call_state=None):
                    help="通話外でも音量キーを送る (通常は不要)")
     p.add_argument("--json", action="store_true", help="JSONで出力")
     args = p.parse_args(argv)
+    if not 0 <= args.target <= 15:
+        print("--target は 0..15 で指定してください。", file=sys.stderr)
+        return 2
+    if args.presses < 0:
+        print("--presses は 0 以上で指定してください。", file=sys.stderr)
+        return 2
     ctl = control or ScoVolumeControl()
     call_state = get_call_state or android.call_state
 

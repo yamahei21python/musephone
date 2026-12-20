@@ -18,9 +18,13 @@ def connect_to_pi(log, mark, host=PI_HOST, user=None):
     """
     cmd = ssh_base(host=host, user=user, timeout=20, strict=False,
                    batch=False, use_proxy=True)
-    r = subprocess.run(
-        cmd + ["cat ~/.config/musephone/token"],
-        capture_output=True, text=True, timeout=60)
+    try:
+        r = subprocess.run(
+            cmd + ["cat ~/.config/musephone/token"],
+            capture_output=True, text=True, timeout=60)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        return None, None, ("token_fetch_failed",
+                            f"{type(e).__name__}: {e}"[:200])
     token = r.stdout.strip()
     mark("cred_fetched")
     if r.returncode != 0 or not token:

@@ -35,6 +35,8 @@ BITRATE = 16000
 
 # ---- TCP transport (本番採用) ----
 MAX_FRAME_AGE_MS = 300
+# 12byteヘッダ + Opusフレーム上限(4KB) に余裕を見た受信長上限
+MAX_FRAME_BYTES = 8192
 
 
 class TcpSender:
@@ -82,33 +84,45 @@ class TcpReceiver(threading.Thread):
         return buf
 
     def run(self):
-        conn, _ = self.srv.accept()
-        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        t0 = None
-        while True:
-            head = self._read_exact(conn, LEN.size)
-            if head is None:
-                break
-            (flen,) = LEN.unpack(head)
-            data = self._read_exact(conn, flen)
-            if data is None:
-                break
+        conn = None
+        try:
+            conn, _ = self.srv.accept()
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            t0 = None
+            while True:
+                head = self._read_exact(conn, LEN.size)
+                if head is None:
+                    break
+                (flen,) = LEN.unpack(head)
+                if flen <= 0 or flen > MAX_FRAME_BYTES:
+                    break
+                data = self._read_exact(conn, flen)
+                if data is None:
+                    break
+                try:
+                    ftype, seq, ts, payload = unpack_frame(data)
+                except ValueError:
+                    continue
+                if ftype == TYPE_BYE:
+                    break
+                if ftype != TYPE_AUDIO:
+                    continue
+                now = time.monotonic()
+                if t0 is None:
+                    t0 = now - ts / 1000
+                age_ms = (now - t0) * 1000 - ts
+                self.stats["received"] += 1
+                if age_ms > MAX_FRAME_AGE_MS and self.stats["received"] > 10:
+                    self.stats["stale_dropped"] += 1
+                    continue
+                self.on_pcm(self.codec.decode(payload))
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
             try:
-                ftype, seq, ts, payload = unpack_frame(data)
-            except ValueError:
-                continue
-            if ftype == TYPE_BYE:
-                break
-            if ftype != TYPE_AUDIO:
-                continue
-            now = time.monotonic()
-            if t0 is None:
-                t0 = now - ts / 1000
-            age_ms = (now - t0) * 1000 - ts
-            self.stats["received"] += 1
-            if age_ms > MAX_FRAME_AGE_MS and self.stats["received"] > 10:
-                self.stats["stale_dropped"] += 1
-                continue
-            self.on_pcm(self.codec.decode(payload))
-        conn.close()
-        self.srv.close()
+                self.srv.close()
+            except OSError:
+                pass
