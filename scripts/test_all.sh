@@ -14,7 +14,13 @@ PYTHONDONTWRITEBYTECODE=1
 export PYTHONDONTWRITEBYTECODE
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/musephone-test.XXXXXX") || exit 2
-trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+# 片付けは EXIT のみ。INT/HUP/TERM は明示的に exit する
+# (trap で rm だけ実行するとシグナルを飲み込み、wait 中断後も続行して
+#  誤った PASS/FAIL 集計になる)。
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 130' INT
+trap 'exit 129' HUP
+trap 'exit 143' TERM
 
 idx=0
 : >"$tmp/suites"

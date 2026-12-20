@@ -58,7 +58,7 @@
 | H1 | `relay` / `queue_server` の HTTP ハンドラに `timeout=10`。body drain 中の Timeout/OSError は 500 にせず接続 close（stalled body 回帰テスト2本） | `relay/relay.py`, `queue_server.py` | 修正済 |
 | H2 | `PingTracker.note_ping` を `send_ctrl` 前に移動。送信例外時は新設 `discard_ping` で pending 除去（pong 受信済みなら減らさない）。テスト3本 | `phone-call/net_diag.py`, `phone-call/test_call.py` | 修正済 |
 | H3 | `EventLog.close()` を終端化（冪等・close 後の emit は no-op・再オープンなし）。既存テスト1本は仕様変更として期待値反転（理由コメント付き） | `phone-call/event_log.py` | 修正済 |
-| H4 | `install-service.sh` に `umask 077`。生成 unit は 0600、proxy 資格情報が出力されないことをテストで固定 | `dedicated-phone/phone-bridge/install-service.sh` | 修正済 |
+| H4 | `install-service.sh` に `umask 077`。生成 unit は 0600、proxy 資格情報が出力されないことをテストで固定 | `voice-conversation/voice-system/install-service.sh` | 修正済 |
 | H5 | 秘密キー判定規則（`_SECRET_SUFFIXES` の接尾辞一致）を docstring に明記。挙動不変＋回帰ケース追加 | `phone-call/event_log.py` | 修正済 |
 
 ### 2.3 結合テスト（T1〜T5）
