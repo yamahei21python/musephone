@@ -364,7 +364,7 @@ LINE発信経路の誤発信防止・放置通話防止・watchdog/終了検知�
   `musephone-bridge.service` は `WorkingDirectory=%h/musephone/phone-call`、
   `ExecStart=/usr/bin/python3 %h/musephone/phone-call/pi_bridge.py --serve --port 19001 --prebuffer-ms 500`。
   `LINE-CALL.md` のパス表記も `~/musephone/phone-call/` に揃えた。ただし実機での新パス配備は未検証
-  (`line_call.py` の `REMOTE_DIR` は `MUSEPHONE_PI_DIR` 環境変数、既定 `~/musephone/phone-call`)。
+  (`line_call.py` の `_remote_dir()` は `MUSEPHONE_PI_DIR` 環境変数、既定 `~/musephone/phone-call`)。
 - 秘密値混入防止: `scripts/check_secrets.sh` + `.githooks/pre-commit`。有効化は `git config core.hooksPath .githooks`。
   staged/tracked の実値パターン (`sk-` / `AIza` / `ghp_` / `BEGIN ... PRIVATE KEY` / `Authorization: Bearer`) と
   禁止ファイル名を検査し、秘密値本体は出力せずパスと行番号のみ表示、違反時 exit 1。
@@ -381,8 +381,8 @@ LINE発信経路の誤発信防止・放置通話防止・watchdog/終了検知�
 ## 20. 旧 REMOTE_DIR・配備パス表記の更新 (2026-12-21)
 
 - Pi 配備先の旧表記を `~/musephone/phone-call` に統一 (§16 の SSH リモートコマンド表記、§18)。
-- `line_call.py` の `REMOTE_DIR` は `MUSEPHONE_PI_DIR` 環境変数、既定 `~/musephone/phone-call` (§18 の注記を更新)。
-- 出典: `phone-call/line_call.py` (`REMOTE_DIR`)、`phone-call/docs/decisions.md` §16/§18。
+- `line_call.py` の旧 `REMOTE_DIR` 定数は `_remote_dir()` 遅延解決へ変更 (`MUSEPHONE_PI_DIR` 環境変数、既定 `~/musephone/phone-call`、§18 の注記を更新)。
+- 出典: `phone-call/line_call.py` (`_remote_dir` / `DEFAULT_REMOTE_DIR`)、`phone-call/docs/decisions.md` §16/§18。
 
 ## 21. R5 の変更 (2026-12-21)
 
