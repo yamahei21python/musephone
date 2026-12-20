@@ -7,7 +7,7 @@
   失敗の死因がSSH切断SIGHUPだったため)。tokenは
   ~/.config/musephone/token (0600) と ctrl auth で照合するまで
   他の ctrl/audio を処理しない (token必須・fail-closed、2026-12-20監査)。
-フレームは relay.pack_frame 形式。TYPE_AUDIO=1 (Opus 20ms),
+フレームは audio_relay.pack_frame 形式。TYPE_AUDIO=1 (Opus 20ms),
 TYPE_CTRL=10 (JSON)。発信は VM からの ctrl dial を受けたとき1回だけ。
 発信後SCOノードが現れない場合は切断して sco_timeout をVMへ報告する
 (ScoWatchdog。通話中のプロファイル切替はeSCO競合を踏むため行わない)。
