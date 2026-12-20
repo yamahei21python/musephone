@@ -259,23 +259,44 @@ class FrameChannel:
     def recv_loop(self, on_audio, on_ctrl, on_close=None):
         """フレーム境界を読み、音声はpayload、ctrlはdictでコールバック。
 
-        切断で on_close を呼んで return。不正フレームはスキップ。
+        切断 (EOF/OSError) で on_close を1回呼んで return。
+        不正フレーム/非dict ctrlはスキップ。
         """
         buf = b""
+        closed = False
+
+        def close_once():
+            nonlocal closed
+            if not closed:
+                closed = True
+                if on_close:
+                    on_close()
+
+        def read_more():
+            # socket.close 等で recv が OSError を投げても静かに終了する
+            # (musephone.common.framing.FrameChannel と同挙動)。
+            try:
+                return self.sock.recv(65536)
+            except OSError:
+                close_once()
+                return None
+
         while True:
             while len(buf) < LEN.size:
-                chunk = self.sock.recv(65536)
+                chunk = read_more()
+                if chunk is None:
+                    return
                 if not chunk:
-                    if on_close:
-                        on_close()
+                    close_once()
                     return
                 buf += chunk
             (flen,) = LEN.unpack(buf[:LEN.size])
             while len(buf) < LEN.size + flen:
-                chunk = self.sock.recv(65536)
+                chunk = read_more()
+                if chunk is None:
+                    return
                 if not chunk:
-                    if on_close:
-                        on_close()
+                    close_once()
                     return
                 buf += chunk
             data, buf = buf[LEN.size:LEN.size + flen], buf[LEN.size + flen:]
@@ -300,5 +321,7 @@ class FrameChannel:
                 try:
                     obj = json.loads(payload.decode())
                 except (ValueError, UnicodeDecodeError):
+                    continue
+                if not isinstance(obj, dict):
                     continue
                 on_ctrl(obj)

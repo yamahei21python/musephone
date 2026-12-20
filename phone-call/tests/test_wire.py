@@ -142,6 +142,30 @@ class TestFrameChannel(unittest.TestCase):
         self.assertTrue(closed)
         self.assertEqual(rx.last_seq, 2)
 
+    def test_non_dict_ctrl_skipped(self):
+        # 正常JSONだがdictでない ctrl は捨てる (on_ctrlの .get で落ちない)。
+        rx = wire.FrameChannel(self.sb)
+        audio, ctrl, closed = [], [], []
+        t = self._start_recv(rx, audio, ctrl, closed)
+        bad = pack_frame(0, 0, json.dumps([1, 2]).encode(), wire.TYPE_CTRL)
+        good = pack_frame(1, 0, json.dumps({"event": "ok"}).encode(),
+                          wire.TYPE_CTRL)
+        self.sa.sendall(LEN.pack(len(bad)) + bad + LEN.pack(len(good)) + good)
+        self.sa.close()
+        t.join(timeout=2)
+        self.assertEqual(ctrl, [{"event": "ok"}])
+        self.assertTrue(closed)
+
+    def test_on_close_once_on_recv_oserror(self):
+        # recv の OSError (接続リセット等) でも on_close を1回呼んで終了。
+        class _ErrSocket:
+            def recv(self, _n):
+                raise ConnectionResetError("reset")
+        closed = []
+        wire.FrameChannel(_ErrSocket()).recv_loop(
+            [].append, [].append, lambda: closed.append(True))
+        self.assertEqual(closed, [True])
+
 
 if __name__ == "__main__":
     unittest.main()
