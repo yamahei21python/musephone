@@ -10,7 +10,6 @@ import argparse
 import json
 import math
 import os
-import secrets
 import socket
 import struct
 import subprocess
@@ -20,14 +19,15 @@ import time
 import wave
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from gemini_live import (LiveConnectionClosed, RealLiveClient,
+from gemini_live import (RealLiveClient,
                          connect_with_retry, mask_handle,
                          parse_server_message, resample_24k_to_16k)
 from relay import OpusCodec, FRAME_SAMPLES
-from wire import BATCH_FRAMES, TYPE_AUDIO, TYPE_CTRL, FrameChannel
+from wire import BATCH_FRAMES, TYPE_AUDIO, FrameChannel
 from link_direct import connect_direct, PI_HOST
 from event_log import EventLog, sanitize
 from audio_input import InputProcessor, dither_frame
+from dsp import frame_rms
 from conversation_control import (ConversationStageTracker,
                                   FALLBACK_INSTRUCTION,
                                   GreetingFallbackMonitor, NarrationFilter)
@@ -366,8 +366,7 @@ class Orchestrator:
         n = len(pcm) // 2
         rms = 0.0
         if n:
-            s = struct.unpack(f"<{n}h", pcm[:n * 2])
-            rms = math.sqrt(sum(x * x for x in s) / n)
+            rms = frame_rms(pcm)
             self.user_rms_peak = max(self.user_rms_peak, rms)
             self.sco_silence.note_frame(rms)
         self.rms_gain_series.add(
@@ -441,8 +440,7 @@ class Orchestrator:
         n = len(pcm) // 2
         if not n:
             return
-        samples = struct.unpack(f"<{n}h", pcm[:n * 2])
-        rms = math.sqrt(sum(x * x for x in samples) / n)
+        rms = frame_rms(pcm)
         if rms > 800:
             self.silence.note_user_speech(self.now())
             self.greeting_fallback.note_user_speech(self.now())
