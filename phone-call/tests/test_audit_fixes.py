@@ -7,7 +7,8 @@ import tempfile
 import unittest
 from unittest import mock
 
-import helpers  # noqa: F401
+import helpers
+from helpers import FakeLink, make_bridge
 import gemini_live
 import pi_bridge
 import store_call
@@ -15,18 +16,6 @@ from jobs import JobQueue
 from test_call import Orchestrator, SilenceMonitor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-
-
-class FakeLink:
-    def __init__(self):
-        self.ctrl = []
-
-    def send_ctrl(self, obj):
-        self.ctrl.append(obj)
-
-
-def make_bridge(tmp, token="secret-token", **kw):
-    return pi_bridge.Bridge(link=FakeLink(), token=token, raw_dir=tmp, **kw)
 
 
 class TestApprovalGuards(unittest.TestCase):

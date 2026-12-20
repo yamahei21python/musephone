@@ -15,7 +15,7 @@
 ## 2. 音声経路・BT/SCO
 
 - Androidは通常アプリに通話音声を渡さないため、Androidを Audio Gateway (AG)、Piを Bluetooth HFP Hands-Free (HF) ヘッドセット役にして SCO音声を取得。PipeWire/WirePlumber、bluez5.roles既定に hfp_hf 含む、hfphsp-backend既定 native。ATコマンドは最小限、発信・切断・DTMFはADB。
-- 音声が取れない場合の次候補: `bluez5.hfphsp-backend = ofono` + ofono。
+- 現行設定 `51-musephone-hfp.conf` は `bluez5.hfphsp-backend = "ofono"` を採用 (2026-12-20、native の transport 再生成 race 回避。backend 選択は設定ファイルのみでコード分岐なし)。headless 用に `ofono-musephone.conf` を `/etc/dbus-1/system.d/` へ配置し HandsfreeAudioAgent 登録を許可。ロールバックは backend=native + wireplumber再起動 + ofono停止。
 - `seat-monitoring` 無効化 (50-bluez-no-seat.conf) でヘッドレスでも bluez monitor 起動。
 - precheckの順序: go_home → bluezノード/call_state取得 → 状態0なら毎回BT完全切断→Xperia発再接続 (BtResetter) → 必要ならプロファイルを audio-gateway へ → 検証。
 - BtResetter の理由: eSCO二重セットアップ競合 (bluez#2987等) はACLを切るまで回復せず、残存ノードが無くてもSCOが開かない (store-call-3: クリーン状態から発信しても未出現、成功した4回目は接続直後の初回通話)。残存検出時だけでなく毎回ACLを張り直し「接続直後の初回通話」条件を作る。
@@ -210,7 +210,7 @@
 - DESIGN.md 記載の未確認: 店舗実発信の前に「対策後構成での再テスト発信1回による実音質・エコー・終了検出の確認」が残る。テスト発信は初回ブチブチ→対策後再テストは bridge 死亡で無音→常駐化で対策、の経緯。
 - 目標音量6は事前検証 (0.09倍スケール) ベース。実回線で反響が残れば5、ゲート不発なら7へ段階調整する前提。
 - 実回線での Live 再接続の完全検証はテスト発信・モック中心 (実通話切断後の再接続テストが残課題)。
-- 音声が取れない場合の次候補 ofono は未採用。
+- ofono は採用済み (2026-12-20、`51-musephone-hfp.conf` で backend=ofono、`ofono-musephone.conf` の D-Bus policy 適用済み)。実通話での SCO 出現は未確認。
 - コード内記述のズレ (コード値が正)。以下は docs/docstring 修正で解消済み (履歴として残す):
   - [解消済み] DESIGN.md「AGC上限を4->10倍へ上げた」および pi_bridge.py 音量コメント「AGC最大10倍」は旧値。現行 audio_input.GAIN_MAX=32.0 (GAIN_PRIME_MAX=24.0)。→ DESIGN.md は 4->10->32倍へ修正済。
   - [解消済み] DESIGN.md「SCO watchdog: 発信後5秒ノード無しでプロファイル切替試行、12秒で自動切断」は旧仕様。現行 ScoWatchdog は切替を廃止し12秒 timeout のみ (precheck時のみ profile switch)。→ DESIGN.md 修正済。
@@ -221,20 +221,20 @@
 
 ## 13. 出典表
 
-| 節 | 出典 (ファイル:行) |
+| 節 | 出典 (ファイル・関数/節) |
 |---|---|
-| 1 回線・帯域 | DESIGN.md:22-33, 71-77, 87-94; relay.py:1-16, 29-32, 230-232, 256-309; pi_bridge.py:1082-1108, 1421-1422; link_direct.py:1-10 |
-| 2 音声経路・BT/SCO | DESIGN.md:16-20, 89-91, 99-108; README-HFP.md:3-28; pi_bridge.py:1-21, 128-189, 332-369, 392-570, 572-642, 801-810, 899-913, 915-1028, 1029-1062, 1286-1398, 1401-1460; test_call.py:904-928; tests/test_sco_residual.py:80; tests/test_sco_watchdog.py:16-25; tests/test_go_home.py:1-28 |
-| 3 音量制御 | pi_bridge.py:191-219, 221-329, 1219-1251, 1327-1337; DESIGN.md:123-136; tests/test_volume_control.py:1-11, 121-148, 166-198 |
-| 4 音声入力 | audio_input.py:1-70, 73-89, 103-147, 150-209, 212-273; DESIGN.md:130-136; tests/test_audio_input.py:110-160, 167-202 |
-| 5 会話制御 | conversation_control.py:1-229; test_call.py:44-48, 62-184, 224-228, 438-458, 599-618, 626-676, 732-741, 772-778, 790-814, 985-998, 1026-1033; DESIGN.md:137-139; tests/test_pre_gate_suppression.py:1-10; tests/test_echo_mute.py:17-20 |
-| 6 会話段階 | conversation_control.py:232-323; store_call.py:1-20, 123-161; test_call.py:1009-1018, 1026-1037; tests/test_live_reconnect.py:77 |
-| 7 Gemini Live | gemini_live.py:1-64, 73-203, 213-244, 291-529, 563-633; test_call.py:44-48, 528-633, 679-814, 929-953; DESIGN.md:78-85; tests/test_model38_echo.py:1-8, 23-30; tests/test_live_setup_race.py:1-25; tests/test_live_reconnect.py:1-50 |
-| 8 安全ガード | gemini_live.py:51-64, 117-156; test_call.py:196-201, 956-960, 1186-1205; pi_bridge.py:989-1009; jobs.py:1-6, 12-20, 82-96; store_call.py:1-30, 93-108; call.py:1-16, 23, 69-79; DESIGN.md:35-47 |
-| 9 ジョブ・保存物 | jobs.py:12-102; store_call.py:1-190; test_call.py:194-286, 816-1020, 1043-1183; event_log.py:1-74; pi_bridge.py:830-872, 1358-1398; README.md:55-67 |
-| 10 計測・観測 | metrics.py:1-452; observability.py:1-234; pi_bridge.py:645-798, 845-872, 1205-1217, 1264-1284, 1347-1356; test_call.py:339-436, 462-513, 1043-1102, 1110-1145; event_log.py:1-81; DESIGN.md:87-98 |
-| 11 旧経路 | relay.py:1-33, 50-131; link_direct.py:1-49; DESIGN.md:116-118 (旧経路コードは削除済み) |
-| 12 未検証・残課題 | DESIGN.md:58-85, 119-121; pi_bridge.py:202-208; relay.py:11, 32; audio_input.py:9-12, 73-77; mock_call.py:2-10; gemini_live.py:8-10 |
+| 1 回線・帯域 | DESIGN.md「128kbps制約への対処」「Phase 1.5 追記」「現行構成」; relay.py 冒頭 docstring・`pack_frame`・`unpack_frame`・`TcpSender`・`TcpReceiver`; pi_bridge.py 冒頭 docstring・`Bridge.__init__`・`Link.send_batch`; link_direct.py 冒頭 docstring・`connect_direct` |
+| 2 音声経路・BT/SCO | DESIGN.md「構成」「現行構成」; README-HFP.md「方式の判断」「手順」「落とし穴」; pi_bridge.py 冒頭 docstring・`Bridge.__init__`・`Bridge.on_ctrl`・`Bridge.ensure_hangup`・`Bridge.hangup`・`Bridge.start_recorder`・`Bridge._on_recorder_eof`・`Bridge.start_player`・`Bridge._sync_audio`・`Bridge._sampler_loop`・`Bridge._node_poller`・`Bridge._state_poller`・`Bridge.run`・`main`; test_call.py `Orchestrator` (`SilenceMonitor` / `ScoSilenceMonitor`); tests/test_sco_residual.py `TestBtResetter`・`TestScoSilenceMonitor`; tests/test_sco_watchdog.py `TestScoWatchdog`; tests/test_go_home.py `TestGoHome` |
+| 3 音量制御 | pi_bridge.py `Bridge.pi_metrics`・`Bridge.on_ctrl`・`Bridge._volume_control_async`・`Bridge._sync_audio`; DESIGN.md「追記（2026-12-20夜、反響・応答前発話対策）」; tests/test_volume_control.py `TestParseStreamVolumes`・`TestVolumeKeyPlan`・`TestSendVolumeKeys`・`TestWpctlSinkRemoved`・`TestSettingsMinimizationRemoved` |
+| 4 音声入力 | audio_input.py 冒頭 docstring・定数群 (`SPEECH_RMS_MIN` / `GATE_*` / `RING_FRAMES` / `TARGET_RMS` / `SOFT_CLIP`)・`is_speech_frame`・`GainNormalizer`・`InputProcessor`; dsp.py 定数群 (`TONE_*`)・`spectral_concentration`・`is_tone_frame`; DESIGN.md「追記（2026-12-20夜、反響・応答前発話対策）」; tests/test_audio_input.py `TestInputProcessor`・`TestInternalBoost` |
+| 5 会話制御 | conversation_control.py `classify_turn_text`・`NarrationFilter`・`GreetingFallbackMonitor`; test_call.py `EchoMute`・`SilenceMonitor`・`ScoSilenceMonitor`・`Orchestrator._on_pi_audio`・`Orchestrator._live_lost`・`Orchestrator._live_reconnect`・`Orchestrator._send_client_turn`・`Orchestrator._live_keepalive`・`Orchestrator._goaway_reconnect`・`Orchestrator.live_recv_loop`・`Orchestrator._run`; DESIGN.md「追記（2026-12-20夜、反響・応答前発話対策）」; tests/test_pre_gate_suppression.py `TestPreGateTurnSuppression`・`TestReconnectBeforeGate`; tests/test_echo_mute.py `TestEchoMute` |
+| 6 会話段階 | conversation_control.py `ConversationStageTracker`; store_call.py 冒頭 docstring・`cmd_dial`; test_call.py `Orchestrator.conversation_established`・`Orchestrator.purpose_completed`・`Orchestrator._run`; tests/test_live_reconnect.py `TestStageTracker` |
+| 7 Gemini Live | gemini_live.py 冒頭 docstring・`extract_vocabulary`・`build_system_prompt`・`build_setup_message`・`build_audio_message`・`parse_server_message`・`resample_24k_to_16k`・`RealLiveClient`・`connect_with_retry`・`SessionController`; test_call.py `Orchestrator._on_pi_audio`・`Orchestrator._live_lost`・`Orchestrator._live_reconnect`・`Orchestrator._goaway_reconnect`・`Orchestrator.live_recv_loop`; DESIGN.md「Phase 1.5 追記」; tests/test_model38_echo.py `TestDefaultModel`; tests/test_live_setup_race.py `TestSetupGuard`; tests/test_live_reconnect.py `TestResumptionSetup` |
+| 8 安全ガード | gemini_live.py `SAFETY_CLAUSES`・`build_system_prompt`・`RealLiveClient`; test_call.py `Orchestrator.__init__`・`Orchestrator.run`・`Orchestrator._run`; pi_bridge.py `Bridge.on_ctrl` (dial guard); jobs.py 冒頭 docstring・`JobQueue.transition`; store_call.py 冒頭 docstring・`cmd_dial`; call.py 冒頭 docstring・`normalize`・`cmd_dial`; DESIGN.md「安全策（必須）」 |
+| 9 ジョブ・保存物 | jobs.py `JobQueue`; store_call.py `cmd_enqueue`・`cmd_approve`・`cmd_show`・`cmd_dial`・`main`; test_call.py `Orchestrator.__init__`・`Orchestrator.live_recv_loop`・`Orchestrator._run`; event_log.py `EventLog`・`sanitize`; pi_bridge.py `Bridge.run`・`load_token`・`main`; README.md「BT・音量の手動操作（スクリプト化済み）」 |
+| 10 計測・観測 | metrics.py `Distribution`・`JitterEstimator`・`SecondSeries`・`TimingTracker`・`TurnTracker`・`StateTransitions`・`render_summary_markdown`・`append_index`; observability.py `parse_*` 群・`SeriesStats`・`SystemSampler`; pi_bridge.py `Bridge._sampler_loop`・`Bridge.pi_metrics`・`Bridge._call_end_snapshot_async`・`Bridge.run`; test_call.py `Orchestrator.send_ping`・`Orchestrator.on_ctrl`・`Orchestrator._sample_tcp_stats`・`Orchestrator._run`; event_log.py `EventLog`・`sanitize`; DESIGN.md「現行構成」 |
+| 11 旧経路 | relay.py 冒頭 docstring・`pack_frame`・`unpack_frame`・`TcpSender`・`TcpReceiver`; link_direct.py 冒頭 docstring・`connect_direct`; DESIGN.md「現行構成」(旧経路コードは削除済み) |
+| 12 未検証・残課題 | DESIGN.md「環境確認結果」「Phase 1.5 追記」「現行構成」; pi_bridge.py `Bridge.__init__`; relay.py 冒頭 docstring・`TcpSender`; audio_input.py 冒頭 docstring・定数群; mock_call.py 冒頭 docstring; gemini_live.py 冒頭 docstring |
 
 ## 14. 観測面の拡張 (2026-12-20)
 
@@ -311,7 +311,7 @@ LINE発信経路の誤発信防止・放置通話防止・watchdog/終了検知�
   - `line_call.py` は `--approved` 必須 (無いと exit 2、発信しない)。`approved=True` ハードコード廃止。
   - 友だち名 `LINE_FRIEND_NAME` (VM環境変数、または `--friend NAME`) 必須。未指定は発信前に exit 2。
   - VM → Pi の SSH リモートコマンドに `LINE_FRIEND_NAME=<quote> python3 ~/musephone-call/line_dial_pi.py` の形で前置して渡す。
-  - `line_call.py` の SSH オプションは `session_connect` と同等 (`-i ~/.ssh/id_ed25519`, `UserKnownHostsFile`, `StrictHostKeyChecking=no`, `BatchMode=yes`, ConnectTimeout=25、ProxyCommand は `MUSEPHONE_SSH_PROXY` で挿入)。
+  - `line_call.py` の SSH オプションは `pi_ssh.ssh_base(timeout=25, strict=True, batch=True)` (`-i` は `MUSEPHONE_SSH_KEY` 既定 `~/.ssh/id_ed25519`, `UserKnownHostsFile`, `StrictHostKeyChecking=no`, `BatchMode=yes`, ConnectTimeout=25、ProxyCommand は `MUSEPHONE_SSH_PROXY` で挿入)。`session_connect` は `timeout=20, strict=False, batch=False`。
   - `line_dial_pi.py`: `LINE_FRIEND_NAME` 空なら adb を叩かず return 2。友だち一致は `text`/`desc` 両方。プロフィール画面に本人名が出ていることを確認してから「音声通話」を押す (不一致なら return 1)。「開始」タップ後、通話画面 (マイク/通話中/スピーカー/保留 のいずれか) を確認してから `LINE_VOICE_CALL_TAPPED` を出力 (出なければ return 1)。
   - `line_call.sh`: `set -eu`、`LINE_FRIEND_NAME` 必須＋プロフィール名 verify、hangup は×タップ後に `adb shell am force-stop jp.naver.line.android` を追加。
   - 方針: 座標固定より UI 検証優先 (テキスト/desc 一致＋本人名確認＋通話画面確認)。
@@ -323,7 +323,7 @@ LINE発信経路の誤発信防止・放置通話防止・watchdog/終了検知�
   - `arm_external` 時点の `ScoWatchdog.timeout_after` は 120秒 (ADB UI操作を吸収)。
   - VM の external dial hook 成功後に `{"cmd": "external_dial_done"}` ctrl を送り、Pi はこれで watchdog を `timeout_after=45.0` に再設定し `dial_at` を再スタート (SCOノード待ち45秒を dial 完了後から計測)。timing mark `external_dial_done`。
 - external の終了検知と無応答:
-  - VM `Orchestrator` の `SilenceMonitor.no_answer_after` は external 時 150秒 (通常 90秒のまま)。
+  - VM `Orchestrator` の `SilenceMonitor.no_answer_after` は external 時 180秒 (発信UI完了後から計測、通常 90秒のまま)。150秒案は arm 時点開始で UI 操作約20秒を含み応答済みでも `hangup_no_answer` になる実測があったため不採用。
   - SCO ノードが一度出た後に消えたら、external では `gate_released` 前でも通話終了扱い (`external_call_ended_nodes_gone`)。応答前なら `failure_reason="external_ended_before_gate"`。
 - 未検証のまま残る点: LINE 音声が Bluetooth SCO に乗るか (Android の VoIP ルート次第)。乗らない場合は SCOノード未出現で watchdog timeout になる。実機確認待ち。
 - 出典: `line_call.py` (`main`, `line_dial`)、`line_dial_pi.py` (`target_node`, `main`)、`line_call.sh` (`call`/`hangup`)、`android.py` (`hangup_line`, `ensure_hangup`)、`pi_bridge.py` (`Bridge.hangup`, `Bridge.ensure_hangup`, `arm_external`, `external_dial_done` 処理)、`test_call.py` (`SilenceMonitor`, `Orchestrator._external_dial`, `Orchestrator.on_ctrl`, `ScoWatchdog`)、`session_connect.py` (SSHオプション)。

@@ -13,10 +13,13 @@ SHOT_DIR="${LINE_CALL_SHOT_DIR:-/tmp/line-call-steps}"
 mkdir -p "$SHOT_DIR"
 STEP=0
 
+VERIFY_TIMEOUT="${LINE_CALL_VERIFY_TIMEOUT:-5}"
+
 ctl() { "$PY" "$CTL" "$@"; }
 shot() { STEP=$((STEP+1)); ctl shot "$SHOT_DIR/step${STEP}-$1.png" >/dev/null; }
-verify() { # verify <keyword> <label>
-  if ctl verify "$1" >/dev/null 2>&1; then echo "ok: $2"; else echo "NG: $2 (keyword: $1)"; shot "fail-$2"; exit 1; fi
+verify() { # verify <keyword> <label> [timeout秒]
+  local t="${3:-$VERIFY_TIMEOUT}"
+  if ctl verify "$1" --timeout "$t" >/dev/null 2>&1; then echo "ok: $2"; else echo "NG: $2 (keyword: $1)"; shot "fail-$2"; exit 1; fi
 }
 tap() { ctl tap "$1" "$2" --wait "${3:-2}" >/dev/null; }
 
@@ -44,6 +47,9 @@ case "${1:-}" in
     ctl force-stop jp.naver.line.android >/dev/null           # 座標が外れても確実に終了
     ctl home --wait 1 >/dev/null
     shot home
+    if ctl verify "マイクを" --timeout 1 >/dev/null 2>&1; then
+      echo "NG: 通話画面が残存 (マイクを 表示中)"; shot "fail-hangup"; exit 1
+    fi
     echo "通話終了してホームに戻りました"
     ;;
   *)

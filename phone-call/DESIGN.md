@@ -83,7 +83,7 @@ Piの回線はpovoテザリングで128kbps制限の可能性がある。
   テキスト生成経路は同キーで200確認済み。
 - ジョブキュー: SQLite、queued->dialing->talking->done/failed。
   未承認ジョブはdialing不可(例外)、かけ直し1回まで、結果保存。
-- テスト: tests/test_all.py 14件全通過。詳細はTEST-REPORT.md。
+- テスト: tests/test_all.py 13件全通過。詳細は docs/decisions.md。
 
 ## 現行構成（2026-12-20、テスト発信・安定化・監査対応後）
 

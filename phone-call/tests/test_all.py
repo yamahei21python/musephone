@@ -1,12 +1,9 @@
 #!/usr/bin/env python3
 """Phase 1.5 自動テスト。実行: python3 -m unittest discover -s tests -v"""
-import os
-import sys
 import time
 import unittest
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-
+import helpers  # noqa: F401
 import relay
 import codec
 import jobs

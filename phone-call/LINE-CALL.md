@@ -85,8 +85,9 @@ adb exec-out screencap -p > /tmp/xperia-call.png
 
 ## 関連
 
-- 経緯・判定は `PHASE2-LOG.md` の 2026-12-20 23:40 JST の項。
-- oFono D-Bus修正（HandsfreeAudioAgent登録許可）適用済み・dry-run成功も同項に記録。
+- 経緯・判定は `docs/decisions.md` の §16（LINE通話経路の安全ガードと切断対策）の項。
+- oFono D-Bus修正（HandsfreeAudioAgent登録許可）適用済み・dry-run成功も
+  `docs/decisions.md` の「2026-12-20 oFono backend + D-Bus policy」の項に記録。
 
 ## スクリプト（2026-12-20 23:43 JST 作成、同日 安全ガード改訂）
 
@@ -103,8 +104,10 @@ python3 line_call.py --approved --friend "本人名"
 - `--approved` 必須（無いと exit 2、発信しない）。`approved=True` ハードコードは廃止。
 - `LINE_FRIEND_NAME`（VM環境変数）または `--friend NAME` 必須。未指定は発信前に exit 2。
 - VM → Pi の SSH リモートコマンドに `LINE_FRIEND_NAME=<quote> python3 ~/musephone-call/line_dial_pi.py` の形で前置して渡す。
-- SSH オプションは `session_connect` と同等:
-  `-i ~/.ssh/id_ed25519`、`UserKnownHostsFile`、`StrictHostKeyChecking=no`、`BatchMode=yes`、`ConnectTimeout=25`。ProxyCommand は `MUSEPHONE_SSH_PROXY` で挿入。
+- SSH オプションは `pi_ssh.ssh_base(timeout=25, strict=True, batch=True)`:
+  `-i` は `MUSEPHONE_SSH_KEY`（既定 `~/.ssh/id_ed25519`）、`UserKnownHostsFile`、
+  `StrictHostKeyChecking=no`、`BatchMode=yes`、`ConnectTimeout=25`。ProxyCommand は `MUSEPHONE_SSH_PROXY` で挿入。
+  （`session_connect` 側は `timeout=20, strict=False, batch=False` で共通化前の条件）
 - external dial hook 成功後に `{"cmd": "external_dial_done"}` ctrl を送る。
 
 ### line_dial_pi.py（Pi側・ADB UI操作）

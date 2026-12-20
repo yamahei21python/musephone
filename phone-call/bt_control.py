@@ -90,38 +90,35 @@ class BtControl:
                 "mac_masked": mask_mac(mac)}
 
     def _wait_connected(self):
-        deadline = self.clock() + self.connect_wait
-        while self.clock() < deadline:
-            if self.is_connected():
-                return True
-            self.sleep(self.poll_interval)
-        return bool(self.is_connected())
+        return bt.wait_connected(self.is_connected, self.sleep, self.clock,
+                                 self.connect_wait, self.poll_interval)
 
     def connect(self, name=None):
         """Xperia発タップで再接続する (発見可能化→タップ→接続待ち)。"""
         if self.is_connected():
             return {"action": "connect", "ok": True,
                     "detail": "already_connected"}
-        self.set_discoverable(True)
-        try:
-            tapped = bool(self.tap_connect(name) if name
-                          else self.tap_connect())
-            ok = tapped and self._wait_connected()
-        finally:
-            self.set_discoverable(False)
+        tap = (lambda: self.tap_connect(name)) if name else self.tap_connect
+        ok = bt.reconnect_via_tap(self.set_discoverable, tap,
+                                  self._wait_connected)
         return {"action": "connect", "ok": bool(ok)}
 
-    def reset(self, card_id=None, sink=None, source=None):
+    def reset(self, card_id=None, sink=None, source=None, name=None):
         """完全切断→Xperia発再接続 (precheck と同じ BtResetter 経路)。
 
         card_id/sink/source 省略時は現在値から取得する。
+        name 指定時はそのデバイス名をタップ対象にする。
         """
         if card_id is None and sink is None and source is None:
             sink, source, _seen, card_id = self.get_nodes()
+        tap = (lambda: self.tap_connect(name)) if name else self.tap_connect
         return self.resetter_cls(
             self.get_mac, self.disconnect_fn, self.set_discoverable,
-            self.tap_connect, self.is_connected, self.get_nodes,
-            self.get_profile, self.recover).reset(card_id, sink, source)
+            tap, self.is_connected, self.get_nodes,
+            self.get_profile, self.recover,
+            sleep=self.sleep, clock=self.clock,
+            connect_wait=self.connect_wait,
+            poll_interval=self.poll_interval).reset(card_id, sink, source)
 
 
 def main(argv=None, control=None):
@@ -154,7 +151,7 @@ def main(argv=None, control=None):
     elif args.command == "disconnect":
         result = ctl.disconnect()
     else:
-        result = ctl.reset()
+        result = ctl.reset(name=args.name)
 
     if args.json:
         print(json.dumps(result, ensure_ascii=False, default=str))

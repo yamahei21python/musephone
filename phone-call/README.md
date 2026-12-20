@@ -26,10 +26,13 @@
 |---|---|
 | `store_call.py` | 店舗発信の入口（ジョブ登録→承認→発信→結果保存） |
 | `test_call.py` | 通話オーケストレータ（中継・Live接続・会話制御・計測） |
+| `session_connect.py` | 接続前段（SSHでPi token取得→Tailscale直結TCPへリトライ接続） |
+| `report.py` | 出力系（summary・録音wav書き出し・エコー相関） |
+| `mock_call.py` | 実発信なしの実通話モック（TTS店員音声・GatedPlayer検証） |
 | `pi_bridge.py` | Pi側ブリッジ常駐（SCO録音/再生、発信、音量制御、BT再接続） |
 | `gemini_live.py` | Gemini Live接続、台本プロンプト、想定語彙、再接続 |
 | `audio_input.py` | 呼出音カット、ゲート判定、AGC（内部増幅） |
-| `dsp.py` | PCM純関数（RMS、微小ディザ） |
+| `dsp.py` | PCM純関数（フレーム定数、RMS、トーン判定、24k→16kリサンプル、微小ディザ） |
 | `conversation_control.py` | 待機ナレーション破棄、挨拶フォールバック |
 | `relay.py` | TCPフレーミング（pack/unpack）、TcpSender/TcpReceiver |
 | `wire.py` | Pi⇔VMフレーミング送受信（FrameChannel、100msバッチ） |
@@ -50,6 +53,8 @@
 | `android_control.py` | ADB UI操作の共通モジュール＋CLI（ホーム・画面ダンプ/検証・タップ・スクショ・起動/停止） |
 | `pi_ssh.py` | Pi向けSSHコマンドの組み立て（`session_connect` / `line_call` 共通） |
 | `line_call.sh` | LINE発信/終了のシェル一括操作（`LINE_FRIEND_NAME` 必須、UI操作は `android_control.py` CLI） |
+| `51-musephone-hfp.conf` / `50-bluez-no-seat.conf` / `ofono-musephone.conf` | WirePlumber HFP設定（backend=ofono・CVSD固定）・headless bluez monitor有効化・oFono D-Bus policy |
+| `musephone-bridge.service` | Pi側 `pi_bridge.py --serve` の systemd user service |
 | `LINE-CALL.md` | LINE音声通話の発信手順・安全ガード・未検証点 |
 | `docs/decisions.md` | 決定事項・実測根拠の索引（コード読解前の参照用） |
 
@@ -118,9 +123,19 @@ python3 volume_control.py down --presses 1 --yes
    `musephone-bridge.service` をsystemd user serviceとして有効化する。
 4. サーバ側で環境変数を設定する:
    - `GEMINI_API_KEY`: Gemini APIキー
+   - `HTTPS_PROXY`: VM→Pi直結TCP（`link_direct.py`）が必須で読むruntimeプロキシURL
+     （`https_proxy` でも可。URLのport、未指定時は3130へCONNECT）。`gemini_live.py` も参照
    - `MUSEPHONE_PI_HOST`: Piの到達可能アドレス
    - `MUSEPHONE_PI_USER`: PiのSSHユーザー名（token取得用）
+   - `MUSEPHONE_SSH_KEY`: Pi接続SSHの秘密鍵パス（任意。既定 `~/.ssh/id_ed25519`）
+   - `MUSEPHONE_SSH_PROXY`: SSH ProxyCommand（任意。設定時のみ `ssh_base` が挿入）
    - `MUSEPHONE_OPUS_LIB`: libopusのパス（任意。省略時は自動解決）
+   - `MUSEPHONE_TOKEN`: Pi側 `pi_bridge.py` が環境変数でtokenを渡す場合に使用
+     （未設定なら `~/.config/musephone/token`。VM側はSSHでそのファイルを読む）
+   - `MUSEPHONE_BT_DEVICE_NAME`: Pi側BTデバイス名（任意。既定 `RaspberryPi`）
+   - `LINE_FRIEND_NAME`: LINE発信先の友だち名（`line_call.py` / `line_call.sh` で必須）
+   - `LINE_TEST_STORE`: LINE通話テストの店舗名（任意。既定 `テスト店舗`）
+   - `MUSEPHONE_GEMINI_SURROGATE`: surrogate認証経路を使う運用環境のみ `1`
 5. libopus が必要（`codec.py`）。Linux は `libopus.so.0`（例: `libopus0`）、
    macOS は互換ライブラリ（`brew install opus` 等、`libopus.0.dylib`）を
    自動解決する。見つからない場合のみ `MUSEPHONE_OPUS_LIB` で明示指定する。

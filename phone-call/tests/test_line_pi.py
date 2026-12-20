@@ -1,37 +1,15 @@
 """LINE通話経路 (Pi側) の修正テスト: 名前検証・通話画面検証・hangup・watchdog。"""
 import os
-import subprocess
 import tempfile
 import unittest
 from unittest import mock
 
 import helpers  # noqa: F401
+from helpers import make_bridge, make_xml
 import android
+import android_control
 import line_dial_pi
 import pi_bridge
-
-
-def make_xml(nodes):
-    """[(text, desc, (x1, y1, x2, y2)), ...] -> uiautomator xml。"""
-    out = ["<hierarchy>"]
-    for text, desc, (x1, y1, x2, y2) in nodes:
-        out.append(
-            f'<node text="{text}" content-desc="{desc}" '
-            f'bounds="[{x1},{y1}][{x2},{y2}]" />')
-    out.append("</hierarchy>")
-    return "".join(out)
-
-
-class FakeLink:
-    def __init__(self):
-        self.ctrl = []
-
-    def send_ctrl(self, obj):
-        self.ctrl.append(obj)
-
-
-def make_bridge(tmp, token="secret-token"):
-    return pi_bridge.Bridge(link=FakeLink(), token=token, raw_dir=tmp)
 
 
 class TestTargetNode(unittest.TestCase):
@@ -159,7 +137,8 @@ class TestMainFlow(unittest.TestCase):
 class TestHangupLine(unittest.TestCase):
     def test_hangup_line_runs_force_stop(self):
         logs = []
-        with mock.patch.object(android.subprocess, "run") as run:
+        # hangup_line は android_control.force_stop 経由で adb を実行する
+        with mock.patch.object(android_control.subprocess, "run") as run:
             android.hangup_line(log=lambda *a: logs.append(a))
         run.assert_called_once_with(
             ["adb", "shell", "am", "force-stop", "jp.naver.line.android"],

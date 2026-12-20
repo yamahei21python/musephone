@@ -208,6 +208,11 @@ def set_discoverable_pairable(on):
     return ok
 
 
+def bt_device_name(name=None):
+    """BTデバイス名 (引数 > MUSEPHONE_BT_DEVICE_NAME > RaspberryPi)。"""
+    return name or os.environ.get("MUSEPHONE_BT_DEVICE_NAME", "RaspberryPi")
+
+
 def _node_center(node):
     """旧 import 互換。中心座標の計算は android_control に委譲する。"""
     if isinstance(node, str):
@@ -218,8 +223,29 @@ def _node_center(node):
     return android_control.node_center(node)
 
 
+def wait_connected(is_connected, sleep=time.sleep, clock=time.monotonic,
+                   connect_wait=30.0, poll_interval=0.5):
+    """is_connected() が True になるまで待つ。成功/最終状態でbool。"""
+    deadline = clock() + connect_wait
+    while clock() < deadline:
+        if is_connected():
+            return True
+        sleep(poll_interval)
+    return bool(is_connected())
+
+
+def reconnect_via_tap(set_discoverable, tap_connect, wait):
+    """発見可能化→タップ→接続待ち。成功でTrue。発見可能化は必ず戻す。"""
+    set_discoverable(True)
+    try:
+        if not tap_connect():
+            return False
+        return wait()
+    finally:
+        set_discoverable(False)
+
+
 def parse_tap_target(xml, name=None):
-    name = name or os.environ.get("MUSEPHONE_BT_DEVICE_NAME", "RaspberryPi")
     """uiautomator dump XMLから接続タップ座標を返す。純粋関数。
 
     一覧画面では対象デバイス名ノードの中心を返す (行右端の歯車
@@ -231,6 +257,7 @@ def parse_tap_target(xml, name=None):
     詳細画面が別デバイスのものなら誤接続防止のためNone。
     見つからなければNone。
     """
+    name = bt_device_name(name)
     nodes = android_control.parse_nodes(xml)
     header = None
     connect_btn = None
@@ -262,7 +289,6 @@ def go_home(sleep=time.sleep):
 
 
 def xperia_tap_connect(name=None, attempts=3, sleep=time.sleep):
-    name = name or os.environ.get("MUSEPHONE_BT_DEVICE_NAME", "RaspberryPi")
     """XperiaのBluetooth設定画面でPi行をタップしXperia発で接続させる。
 
     Pi発の bluetoothctl connect / ConnectProfile は実測で常時
@@ -270,6 +296,7 @@ def xperia_tap_connect(name=None, attempts=3, sleep=time.sleep):
     SDP record取得timeout)。Xperia発 (設定画面タップ) は成功した。
     そのため再接続はADB UI操作で行う。
     """
+    name = bt_device_name(name)
     for attempt in range(attempts):
         try:
             android_control.start_activity(
@@ -303,12 +330,10 @@ def recover_controller(sleep=time.sleep):
     _log("recover_controller: serdev unbind/bind")
     try:
         for action in ("unbind", "bind"):
-            with open(f"/tmp/.musephone-{action}", "w") as f:
-                f.write("serial0-0")
             r = subprocess.run(
                 ["sudo", "-n", "tee",
                  f"/sys/bus/serial/drivers/hci_uart_bcm/{action}"],
-                stdin=open(f"/tmp/.musephone-{action}"),
+                input="serial0-0",
                 capture_output=True, text=True, timeout=20)
             _log("recover_controller", action, "rc", r.returncode)
             sleep(3)
@@ -354,12 +379,8 @@ class BtResetter:
         self.poll_interval = poll_interval
 
     def _wait_connected(self):
-        deadline = self.clock() + self.connect_wait
-        while self.clock() < deadline:
-            if self.is_connected():
-                return True
-            self.sleep(self.poll_interval)
-        return self.is_connected()
+        return wait_connected(self.is_connected, self.sleep, self.clock,
+                              self.connect_wait, self.poll_interval)
 
     def _wait_card_clean(self):
         """card出現+残存SCOノード無しを待つ。(sink,source,card_id,ok)"""
@@ -379,13 +400,8 @@ class BtResetter:
         if mac:
             self.disconnect(mac)
             self.sleep(2)
-        self.set_discoverable(True)
-        try:
-            if not self.tap_connect():
-                return False
-            return self._wait_connected()
-        finally:
-            self.set_discoverable(False)
+        return reconnect_via_tap(
+            self.set_discoverable, self.tap_connect, self._wait_connected)
 
     def reset(self, card_id, sink, source):
         t0 = self.clock()

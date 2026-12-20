@@ -18,10 +18,31 @@ import sys
 import threading
 import time
 
+from dsp import resample_24k_to_16k  # 再エクスポート (既存 import 互換)
+
 sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
 
 LIVE_HOST = "generativelanguage.googleapis.com"
 LIVE_PATH = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+
+# WebSocket フレーミング定数 (RFC6455)
+WS_OP_TEXT = 0x1
+WS_OP_CLOSE = 0x8
+WS_OP_PING = 0x9
+WS_OP_PONG = 0xA
+WS_FIN_FLAG = 0x80
+WS_MASK_FLAG = 0x80
+WS_OPCODE_MASK = 0x0F
+WS_LEN_MASK = 0x7F
+WS_LEN_EXT16 = 126
+WS_LEN_EXT64 = 127
+WS_LEN_EXT16_MAX = 1 << 16  # 16bit拡張長で表せる上限
+WS_RECV_CHUNK = 65536
+WS_RECV_SLICE_S = 0.05
+WS_CLOSE_CODE_LEN = 2
+WS_REASON_MAX = 500
+WS_BODY_MAX = 500
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 # 2026-12-20 遅延実験 (latency_experiment.py / TEST-REPORT参照):
 # 旧 native-audio は応答遅延2.5〜4.0秒、新世代Liveは約0.8秒。
 # 3.1-flash-live-preview は数値文字起こし完全一致+復唱実施で最良だったが、
@@ -231,24 +252,6 @@ def parse_server_message(msg: dict):
     return pcm, transcript, bool(sc.get("turnComplete"))
 
 
-def resample_24k_to_16k(pcm24: bytes) -> bytes:
-    """単純な線形補間で 24kHz -> 16kHz (電話音質では十分)。"""
-    n = len(pcm24) // 2
-    if n == 0:
-        return b""
-    src = struct.unpack(f"<{n}h", pcm24[:n * 2])
-    out_n = n * 2 // 3
-    out = []
-    for i in range(out_n):
-        pos = i * 1.5
-        j = int(pos)
-        frac = pos - j
-        a = src[j]
-        b = src[j + 1] if j + 1 < n else a
-        out.append(int(a + (b - a) * frac))
-    return struct.pack(f"<{len(out)}h", *out)
-
-
 class MockLiveClient:
     """配線テスト用モック。入力音声の長さに応じて応答トーンと文字起こしを返す。"""
 
@@ -278,14 +281,6 @@ class MockLiveClient:
         pass
 
 
-class LiveConnectionClosed(ConnectionError):
-    """Live接続切断。close_infoに切断の詳細 (code/reason/経過等) を持つ。"""
-
-    def __init__(self, message, close_info=None):
-        super().__init__(message)
-        self.close_info = close_info or {}
-
-
 def mask_handle(handle):
     """resumption handleをログ用にマスクする (末尾4文字のみ)。"""
     if not handle:
@@ -325,7 +320,6 @@ class RealLiveClient:
         # 1本のRLockで直列化する。RLockなのは受信ループ内の
         # ping->pong 送信 (同一スレッド再入) を許すため。
         self._io_lock = threading.RLock()
-        self._send_lock = self._io_lock
         self._frag_payload = b""
         # 切断切り分け用: 接続時刻・受信数・最終メッセージ種別・goAway
         self.connected_at = None
@@ -423,7 +417,7 @@ class RealLiveClient:
     def _read_exact(self, n):
         with self._io_lock:
             while len(self._buf) < n:
-                chunk = self.sock.recv(65536)
+                chunk = self.sock.recv(WS_RECV_CHUNK)
                 if not chunk:
                     raise ConnectionError("connection closed by server")
                 self._buf += chunk
@@ -433,7 +427,7 @@ class RealLiveClient:
     def _read_until(self, marker):
         with self._io_lock:
             while marker not in self._buf:
-                chunk = self.sock.recv(65536)
+                chunk = self.sock.recv(WS_RECV_CHUNK)
                 if not chunk:
                     raise ConnectionError("connection closed during handshake")
                 self._buf += chunk
@@ -445,14 +439,14 @@ class RealLiveClient:
     def _send_frame(self, opcode, payload: bytes):
         import os
         mask = os.urandom(4)
-        header = bytes([0x80 | opcode])
+        header = bytes([WS_FIN_FLAG | opcode])
         n = len(payload)
-        if n < 126:
-            header += bytes([0x80 | n])
-        elif n < 65536:
-            header += bytes([0x80 | 126]) + struct.pack(">H", n)
+        if n < WS_LEN_EXT16:
+            header += bytes([WS_MASK_FLAG | n])
+        elif n < WS_LEN_EXT16_MAX:
+            header += bytes([WS_MASK_FLAG | WS_LEN_EXT16]) + struct.pack(">H", n)
         else:
-            header += bytes([0x80 | 127]) + struct.pack(">Q", n)
+            header += bytes([WS_MASK_FLAG | WS_LEN_EXT64]) + struct.pack(">Q", n)
         masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
         with self._io_lock:
             self.sock.sendall(header + mask + masked)
@@ -468,17 +462,17 @@ class RealLiveClient:
         if len(buf) < 2:
             return None
         b0, b1 = buf[0], buf[1]
-        fin = bool(b0 & 0x80)
-        opcode = b0 & 0x0F
-        masked = bool(b1 & 0x80)
-        n = b1 & 0x7F
+        fin = bool(b0 & WS_FIN_FLAG)
+        opcode = b0 & WS_OPCODE_MASK
+        masked = bool(b1 & WS_MASK_FLAG)
+        n = b1 & WS_LEN_MASK
         pos = 2
-        if n == 126:
+        if n == WS_LEN_EXT16:
             if len(buf) < pos + 2:
                 return None
             n = struct.unpack(">H", buf[pos:pos + 2])[0]
             pos += 2
-        elif n == 127:
+        elif n == WS_LEN_EXT64:
             if len(buf) < pos + 8:
                 return None
             n = struct.unpack(">Q", buf[pos:pos + 8])[0]
@@ -499,504 +493,37 @@ class RealLiveClient:
 
     def _fill_buf(self):
         """ソケットから1回recvしてバッファに追加する (既存のソケットtimeout準拠)。"""
-        chunk = self.sock.recv(65536)
+        chunk = self.sock.recv(WS_RECV_CHUNK)
         if not chunk:
             raise ConnectionError("connection closed by server")
         self._buf += chunk
 
-    def _recv_frame(self):
-        """1メッセージ分を返す (断片化・ping対応)。closeなら None。"""
-        payload = b""
-        while True:
-            with self._io_lock:
-                frame = self._try_take_frame()
-                if frame is None:
-                    self._fill_buf()
-                    continue
-                fin, opcode, data = frame
-                if opcode == 0x9:      # ping -> pong
-                    self._send_frame(0xA, data)
-                    continue
-                if opcode == 0x8:      # close
-                    code = struct.unpack(">H", data[:2])[0] if len(data) >= 2 else None
-                    reason = (data[2:].decode("utf-8", "replace")
-                              if len(data) > 2 else "")
-                    self.close_info = self._close_snapshot(
-                        "ws_close_frame", code=code, reason=reason[:500])
-                    self.ready = False
-                    return None
-                payload += data
-                if fin:
-                    return payload
+    def _next_message(self, deadline=None, sliced=True):
+        """1メッセージ分のpayloadを返す。closeフレームなら None。
 
-    # ---- public API ----
-    def connect(self, timeout=20):
-        import hashlib
-        import os
-        self.sock = self._open_tls(timeout)
-        self.sock.settimeout(timeout)
-        key = base64.b64encode(os.urandom(16)).decode()
-        lines = [
-            f"GET {LIVE_PATH} HTTP/1.1",
-            f"Host: {LIVE_HOST}",
-            "Upgrade: websocket",
-            "Connection: Upgrade",
-            f"Sec-WebSocket-Key: {key}",
-            "Sec-WebSocket-Version: 13",
-            f"x-goog-api-key: {self._auth_header()}",
-            "", "",
-        ]
-        with self._io_lock:
-            self.sock.sendall("\r\n".join(lines).encode())
-        head = self._read_until(b"\r\n\r\n").decode("iso-8859-1", "replace")
-        status = head.split("\r\n", 1)[0]
-        if " 101" not in status:
-            body = self._buf.decode("utf-8", "replace")[:500]
-            self.close()
-            raise ConnectionError(f"WS handshake failed: {status} {body}")
-        accept = base64.b64encode(hashlib.sha1(
-            (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
-        if accept not in head:
-            self.close()
-            raise ConnectionError("WS handshake: bad Sec-WebSocket-Accept")
-        self._send_frame(0x1, json.dumps(self.setup).encode())
-        msg = self.recv_json(timeout=timeout)
-        if msg:
-            self.note_server_message(msg)
-        if not msg or "setupComplete" not in msg:
-            close = self.close_info
-            self.close()
-            raise ConnectionError(
-                f"setup not completed: {json.dumps(msg)[:500]} close={close}")
-        self.ready = True
-        self.connected_at = time.monotonic()
-        return msg
-
-    def send_json(self, obj):
-        if not self.ready:
-            raise ConnectionError("Live setup not completed yet")
-        self._send_frame(0x1, json.dumps(obj).encode())
-
-    def recv_json(self, timeout=None):
-        """1メッセージ受信してJSONを返す。closeフレームなら None。
-
-        受信は最大0.05秒のsliceでロックを解放しながら行うため、
+        フレーム処理 (断片化・ping->pong・close) の単一実装。
+        sliced=True: 最大 WS_RECV_SLICE_S の受信sliceごとにロックを解放し、
         別スレッドの _send_frame が割り込める。タイムアウトしても
-        受信バッファは保持され、次回呼び出しで再開できる。
+        self._buf は保持され次回再開できる。
+        sliced=False: ロック保持のままブロッキング受信 (_recv_frame 用)。
         """
         import socket
-        try:
-            orig_timeout = self.sock.gettimeout()
-        except Exception:
-            orig_timeout = None
-        if timeout is not None:
-            deadline = time.monotonic() + timeout
-        else:
-            deadline = (None if orig_timeout is None
-                        else time.monotonic() + orig_timeout)
-        payload = None
-        try:
-            while payload is None:
-                with self._io_lock:
-                    frame = self._try_take_frame()
-                    if frame is not None:
-                        fin, opcode, data = frame
-                        if opcode == 0x9:      # ping -> pong (RLock再入)
-                            self._send_frame(0xA, data)
-                            continue
-                        if opcode == 0x8:      # close
-                            code = (struct.unpack(">H", data[:2])[0]
-                                    if len(data) >= 2 else None)
-                            reason = (data[2:].decode("utf-8", "replace")
-                                      if len(data) > 2 else "")
-                            self.close_info = self._close_snapshot(
-                                "ws_close_frame", code=code, reason=reason[:500])
-                            self.ready = False
-                            self._frag_payload = b""
-                            return None
-                        self._frag_payload += data
-                        if fin:
-                            payload = self._frag_payload
-                            self._frag_payload = b""
-                        continue
-                    if deadline is not None:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise socket.timeout("timed out")
-                        slice_s = min(0.05, remaining)
-                    else:
-                        slice_s = 0.05
-                    try:
-                        self.sock.settimeout(slice_s)
-                        chunk = self.sock.recv(65536)
-                    except (socket.timeout, TimeoutError):
-                        chunk = None
-                    else:
-                        if not chunk:
-                            raise ConnectionError("connection closed by server")
-                        self._buf += chunk
-                if chunk is None and deadline is not None:
-                    if time.monotonic() >= deadline:
-                        raise socket.timeout("timed out")
-        finally:
-            with self._io_lock:
-                try:
-                    self.sock.settimeout(orig_timeout)
-                except Exception:
-                    pass
-        msg = json.loads(payload.decode("utf-8"))
-        self.note_server_message(msg)
-        return msg
-
-    def send_audio(self, pcm16k: bytes):
-        self.received_bytes += len(pcm16k)
-
-    def recv_response(self):
-        """入力 1 秒分ごとに、応答音声 (24kHz トーン 0.5秒) を 1 つ返す想定の簡易版。"""
-        import math
-        samples = [int(8000 * math.sin(2 * math.pi * 440 * i / 24000))
-                   for i in range(12000)]
-        pcm24 = struct.pack(f"<{len(samples)}h", *samples)
-        text = "（モック応答）はい、在庫ございます。"
-        self.transcript.append(("outputTranscription", text))
-        return pcm24, text, True
-
-    def close(self):
-        pass
-
-
-class LiveConnectionClosed(ConnectionError):
-    """Live接続切断。close_infoに切断の詳細 (code/reason/経過等) を持つ。"""
-
-    def __init__(self, message, close_info=None):
-        super().__init__(message)
-        self.close_info = close_info or {}
-
-
-def mask_handle(handle):
-    """resumption handleをログ用にマスクする (末尾4文字のみ)。"""
-    if not handle:
-        return None
-    return "***" + str(handle)[-4:]
-
-
-class RealLiveClient:
-    """実 Live API 接続 (stdlib のみ、websockets ライブラリ不要)。
-
-    経路: https_proxy へ HTTP CONNECT → TLS → WebSocket ハンドシェイク。
-    認証は環境変数 GEMINI_API_KEY を x-goog-api-key ヘッダに載せる。
-    ヘッダ値をログに出さないこと。
-    """
-
-    def __init__(self, job, model=LIVE_MODEL, vad=DEFAULT_VAD, thinking=DEFAULT_THINKING,
-                 language=DEFAULT_LANGUAGE, custom_vocabulary=True,
-                 resumption_handle=None):
-        self.job = job
-        self.model = model
-        self.resumption_handle = resumption_handle
-        self.resumable = False
-        self.setup = build_setup_message(
-            job, model, vad=vad, thinking=thinking, language=language,
-            custom_vocabulary=custom_vocabulary,
-            resumption_handle=resumption_handle)
-        self.sock = None
-        self._buf = b""
-        # setupComplete受信までは音声等を一切送らない。発信前にSCOノードが
-        # 残っていると音声フレームが流れ続け、接続中スレッドがsetupより
-        # 先にrealtimeInputを送ってサーバにclose 1007
-        # "First message in the stream must be a setup message" で切られる
-        # (2026-12-20 store-call-1、setup_probe.py race2で再現)。
-        self.ready = False
-        self.close_info = None
-        # SSLソケットの送受信は別スレッドから同時に行われるため
-        # 1本のRLockで直列化する。RLockなのは受信ループ内の
-        # ping->pong 送信 (同一スレッド再入) を許すため。
-        self._io_lock = threading.RLock()
-        self._send_lock = self._io_lock
-        self._frag_payload = b""
-        # 切断切り分け用: 接続時刻・受信数・最終メッセージ種別・goAway
-        self.connected_at = None
-        self.messages_received = 0
-        self.last_message_kinds = []
-        self.last_message_at = None
-        self.goaway = None
-
-    def _auth_header(self):
-        import os
-        if os.environ.get("MUSEPHONE_GEMINI_SURROGATE"):
-            # ローカル運用適応: surrogate経路 (鍵はプロセス内に現れない)。
-            # dynamic_credentials は運用環境側モジュールで、repoには含めない。
-            import urllib.request
-            from dynamic_credentials import add_surrogate_to_request
-            req = urllib.request.Request(f"https://{LIVE_HOST}/")
-            add_surrogate_to_request(
-                req, "custom.gemini", allowed_hosts=[LIVE_HOST])
-            for k, v in req.headers.items():
-                if k.lower() == "x-goog-api-key":
-                    return v
-            raise RuntimeError("surrogate header not attached")
-        key = os.environ.get("GEMINI_API_KEY")
-        if not key:
-            raise RuntimeError("GEMINI_API_KEY is not set")
-        return key
-
-    # ---- transport ----
-    def _open_tls(self, timeout):
-        import os
-        import socket
-        import ssl
-        import urllib.parse
-        proxy = os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY")
-        if proxy:
-            p = urllib.parse.urlparse(proxy)
-            raw = socket.create_connection((p.hostname, p.port or 8080), timeout)
-            req = (f"CONNECT {LIVE_HOST}:443 HTTP/1.1\r\n"
-                   f"Host: {LIVE_HOST}:443\r\n\r\n").encode()
-            raw.sendall(req)
-            resp = b""
-            while b"\r\n\r\n" not in resp:
-                chunk = raw.recv(4096)
-                if not chunk:
-                    break
-                resp += chunk
-            status = resp.split(b"\r\n", 1)[0].decode("iso-8859-1", "replace")
-            if " 200" not in status:
-                raw.close()
-                raise ConnectionError(f"proxy CONNECT failed: {status}")
-            # CONNECT応答の余りは通常無いが、あればTLS前に捨てられないので保持
-            self._buf = resp.split(b"\r\n\r\n", 1)[1]
-            if self._buf:
-                raise ConnectionError("unexpected bytes after CONNECT response")
-        else:
-            raw = socket.create_connection((LIVE_HOST, 443), timeout)
-        ctx = ssl.create_default_context()
-        return ctx.wrap_socket(raw, server_hostname=LIVE_HOST)
-
-    def _close_snapshot(self, kind, code=None, reason=""):
-        """切断時点の状態を切り分け用にまとめる (handleはマスク)。"""
-        now = time.monotonic()
-        return {
-            "kind": kind, "code": code, "reason": reason,
-            "connected_s": (round(now - self.connected_at, 2)
-                            if self.connected_at else None),
-            "messages_received": self.messages_received,
-            "last_message_kinds": list(self.last_message_kinds),
-            "since_last_message_s": (round(now - self.last_message_at, 2)
-                                     if self.last_message_at else None),
-            "goaway": self.goaway,
-            "resumable": self.resumable,
-            "resumption_handle": mask_handle(self.resumption_handle),
-        }
-
-    def note_server_message(self, msg):
-        """受信メッセージから再開handle・goAway・統計を更新する。
-
-        sessionResumptionUpdate: resumable=TrueかつnewHandle非空の
-        ときだけ最新handleを上書きする (公式仕様。生成途中は
-        resumable=Falseで空handleが来る)。
-        """
-        self.messages_received += 1
-        self.last_message_at = time.monotonic()
-        self.last_message_kinds = list(msg.keys())
-        upd = msg.get("sessionResumptionUpdate")
-        if upd is not None:
-            self.resumable = bool(upd.get("resumable"))
-            if self.resumable and upd.get("newHandle"):
-                self.resumption_handle = upd["newHandle"]
-        if msg.get("goAway") is not None:
-            self.goaway = msg["goAway"]
-        return upd
-
-    def _read_exact(self, n):
-        with self._io_lock:
-            while len(self._buf) < n:
-                chunk = self.sock.recv(65536)
-                if not chunk:
-                    raise ConnectionError("connection closed by server")
-                self._buf += chunk
-            out, self._buf = self._buf[:n], self._buf[n:]
-            return out
-
-    def _read_until(self, marker):
-        with self._io_lock:
-            while marker not in self._buf:
-                chunk = self.sock.recv(65536)
-                if not chunk:
-                    raise ConnectionError("connection closed during handshake")
-                self._buf += chunk
-            idx = self._buf.index(marker) + len(marker)
-            out, self._buf = self._buf[:idx], self._buf[idx:]
-            return out
-
-    # ---- websocket framing (RFC6455 client) ----
-    def _send_frame(self, opcode, payload: bytes):
-        import os
-        mask = os.urandom(4)
-        header = bytes([0x80 | opcode])
-        n = len(payload)
-        if n < 126:
-            header += bytes([0x80 | n])
-        elif n < 65536:
-            header += bytes([0x80 | 126]) + struct.pack(">H", n)
-        else:
-            header += bytes([0x80 | 127]) + struct.pack(">Q", n)
-        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-        with self._io_lock:
-            self.sock.sendall(header + mask + masked)
-
-    def _try_take_frame(self):
-        """self._buf 先頭の1フレームを解析する。
-
-        フレーム全体が揃っていなければ None を返し、self._buf を一切
-        消費しない (タイムアウトで中断しても次回そのまま再開できる)。
-        揃っていれば (fin, opcode, data) を返し1フレーム分消費する。
-        """
-        buf = self._buf
-        if len(buf) < 2:
-            return None
-        b0, b1 = buf[0], buf[1]
-        fin = bool(b0 & 0x80)
-        opcode = b0 & 0x0F
-        masked = bool(b1 & 0x80)
-        n = b1 & 0x7F
-        pos = 2
-        if n == 126:
-            if len(buf) < pos + 2:
-                return None
-            n = struct.unpack(">H", buf[pos:pos + 2])[0]
-            pos += 2
-        elif n == 127:
-            if len(buf) < pos + 8:
-                return None
-            n = struct.unpack(">Q", buf[pos:pos + 8])[0]
-            pos += 8
-        mask = None
-        if masked:
-            if len(buf) < pos + 4:
-                return None
-            mask = buf[pos:pos + 4]
-            pos += 4
-        if len(buf) < pos + n:
-            return None
-        data = buf[pos:pos + n]
-        if mask:
-            data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
-        self._buf = buf[pos + n:]
-        return fin, opcode, data
-
-    def _fill_buf(self):
-        """ソケットから1回recvしてバッファに追加する (既存のソケットtimeout準拠)。"""
-        chunk = self.sock.recv(65536)
-        if not chunk:
-            raise ConnectionError("connection closed by server")
-        self._buf += chunk
-
-    def _recv_frame(self):
-        """1メッセージ分を返す (断片化・ping対応)。closeなら None。"""
-        payload = b""
         while True:
-            with self._io_lock:
-                frame = self._try_take_frame()
-                if frame is None:
-                    self._fill_buf()
-                    continue
-                fin, opcode, data = frame
-                if opcode == 0x9:      # ping -> pong
-                    self._send_frame(0xA, data)
-                    continue
-                if opcode == 0x8:      # close
-                    code = struct.unpack(">H", data[:2])[0] if len(data) >= 2 else None
-                    reason = (data[2:].decode("utf-8", "replace")
-                              if len(data) > 2 else "")
-                    self.close_info = self._close_snapshot(
-                        "ws_close_frame", code=code, reason=reason[:500])
-                    self.ready = False
-                    return None
-                payload += data
-                if fin:
-                    return payload
-
-    # ---- public API ----
-    def connect(self, timeout=20):
-        import hashlib
-        import os
-        self.sock = self._open_tls(timeout)
-        self.sock.settimeout(timeout)
-        key = base64.b64encode(os.urandom(16)).decode()
-        lines = [
-            f"GET {LIVE_PATH} HTTP/1.1",
-            f"Host: {LIVE_HOST}",
-            "Upgrade: websocket",
-            "Connection: Upgrade",
-            f"Sec-WebSocket-Key: {key}",
-            "Sec-WebSocket-Version: 13",
-            f"x-goog-api-key: {self._auth_header()}",
-            "", "",
-        ]
-        with self._io_lock:
-            self.sock.sendall("\r\n".join(lines).encode())
-        head = self._read_until(b"\r\n\r\n").decode("iso-8859-1", "replace")
-        status = head.split("\r\n", 1)[0]
-        if " 101" not in status:
-            body = self._buf.decode("utf-8", "replace")[:500]
-            self.close()
-            raise ConnectionError(f"WS handshake failed: {status} {body}")
-        accept = base64.b64encode(hashlib.sha1(
-            (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
-        if accept not in head:
-            self.close()
-            raise ConnectionError("WS handshake: bad Sec-WebSocket-Accept")
-        self._send_frame(0x1, json.dumps(self.setup).encode())
-        msg = self.recv_json(timeout=timeout)
-        if msg:
-            self.note_server_message(msg)
-        if not msg or "setupComplete" not in msg:
-            close = self.close_info
-            self.close()
-            raise ConnectionError(
-                f"setup not completed: {json.dumps(msg)[:500]} close={close}")
-        self.ready = True
-        self.connected_at = time.monotonic()
-        return msg
-
-    def send_json(self, obj):
-        if not self.ready:
-            raise ConnectionError("Live setup not completed yet")
-        self._send_frame(0x1, json.dumps(obj).encode())
-
-    def recv_json(self, timeout=None):
-        """1メッセージ受信してJSONを返す。closeフレームなら None。
-
-        受信は最大0.05秒のsliceでロックを解放しながら行うため、
-        別スレッドの _send_frame が割り込める。タイムアウトしても
-        受信バッファは保持され、次回呼び出しで再開できる。
-        """
-        import socket
-        if timeout is not None:
-            deadline = time.monotonic() + timeout
-        else:
-            try:
-                sock_timeout = self.sock.gettimeout()
-            except Exception:
-                sock_timeout = None
-            deadline = (None if sock_timeout is None
-                        else time.monotonic() + sock_timeout)
-        payload = None
-        while payload is None:
             with self._io_lock:
                 frame = self._try_take_frame()
                 if frame is not None:
                     fin, opcode, data = frame
-                    if opcode == 0x9:      # ping -> pong (RLock再入)
-                        self._send_frame(0xA, data)
+                    if opcode == WS_OP_PING:      # ping -> pong (RLock再入)
+                        self._send_frame(WS_OP_PONG, data)
                         continue
-                    if opcode == 0x8:      # close
-                        code = (struct.unpack(">H", data[:2])[0]
-                                if len(data) >= 2 else None)
-                        reason = (data[2:].decode("utf-8", "replace")
-                                  if len(data) > 2 else "")
+                    if opcode == WS_OP_CLOSE:     # close
+                        code = (struct.unpack(">H", data[:WS_CLOSE_CODE_LEN])[0]
+                                if len(data) >= WS_CLOSE_CODE_LEN else None)
+                        reason = (data[WS_CLOSE_CODE_LEN:].decode("utf-8", "replace")
+                                  if len(data) > WS_CLOSE_CODE_LEN else "")
                         self.close_info = self._close_snapshot(
-                            "ws_close_frame", code=code, reason=reason[:500])
+                            "ws_close_frame", code=code,
+                            reason=reason[:WS_REASON_MAX])
                         self.ready = False
                         self._frag_payload = b""
                         return None
@@ -1004,17 +531,21 @@ class RealLiveClient:
                     if fin:
                         payload = self._frag_payload
                         self._frag_payload = b""
+                        return payload
+                    continue
+                if not sliced:
+                    self._fill_buf()
                     continue
                 if deadline is not None:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise socket.timeout("timed out")
-                    slice_s = min(0.05, remaining)
+                    slice_s = min(WS_RECV_SLICE_S, remaining)
                 else:
-                    slice_s = 0.05
+                    slice_s = WS_RECV_SLICE_S
                 try:
                     self.sock.settimeout(slice_s)
-                    chunk = self.sock.recv(65536)
+                    chunk = self.sock.recv(WS_RECV_CHUNK)
                 except (socket.timeout, TimeoutError):
                     chunk = None
                 else:
@@ -1024,6 +555,85 @@ class RealLiveClient:
             if chunk is None and deadline is not None:
                 if time.monotonic() >= deadline:
                     raise socket.timeout("timed out")
+
+    def _recv_frame(self):
+        """1メッセージ分を返す (断片化・ping対応)。closeなら None。"""
+        return self._next_message(sliced=False)
+
+    # ---- public API ----
+    def connect(self, timeout=20):
+        import hashlib
+        import os
+        self.sock = self._open_tls(timeout)
+        self.sock.settimeout(timeout)
+        key = base64.b64encode(os.urandom(16)).decode()
+        lines = [
+            f"GET {LIVE_PATH} HTTP/1.1",
+            f"Host: {LIVE_HOST}",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Sec-WebSocket-Key: {key}",
+            "Sec-WebSocket-Version: 13",
+            f"x-goog-api-key: {self._auth_header()}",
+            "", "",
+        ]
+        with self._io_lock:
+            self.sock.sendall("\r\n".join(lines).encode())
+        head = self._read_until(b"\r\n\r\n").decode("iso-8859-1", "replace")
+        status = head.split("\r\n", 1)[0]
+        if " 101" not in status:
+            body = self._buf.decode("utf-8", "replace")[:WS_BODY_MAX]
+            self.close()
+            raise ConnectionError(f"WS handshake failed: {status} {body}")
+        accept = base64.b64encode(hashlib.sha1(
+            (key + WS_GUID).encode()).digest()).decode()
+        if accept not in head:
+            self.close()
+            raise ConnectionError("WS handshake: bad Sec-WebSocket-Accept")
+        self._send_frame(WS_OP_TEXT, json.dumps(self.setup).encode())
+        msg = self.recv_json(timeout=timeout)
+        if msg:
+            self.note_server_message(msg)
+        if not msg or "setupComplete" not in msg:
+            close = self.close_info
+            self.close()
+            raise ConnectionError(
+                f"setup not completed: {json.dumps(msg)[:WS_BODY_MAX]} close={close}")
+        self.ready = True
+        self.connected_at = time.monotonic()
+        return msg
+
+    def send_json(self, obj):
+        if not self.ready:
+            raise ConnectionError("Live setup not completed yet")
+        self._send_frame(WS_OP_TEXT, json.dumps(obj).encode())
+
+    def recv_json(self, timeout=None):
+        """1メッセージ受信してJSONを返す。closeフレームなら None。
+
+        受信は最大0.05秒のsliceでロックを解放しながら行うため、
+        別スレッドの _send_frame が割り込める。タイムアウトしても
+        受信バッファは保持され、次回呼び出しで再開できる。
+        slice受信で変更したソケットtimeoutは元の値へ戻す。
+        """
+        try:
+            orig_timeout = self.sock.gettimeout()
+        except Exception:
+            orig_timeout = None
+        if timeout is not None:
+            deadline = time.monotonic() + timeout
+        else:
+            deadline = (None if orig_timeout is None
+                        else time.monotonic() + orig_timeout)
+        try:
+            payload = self._next_message(deadline=deadline)
+        finally:
+            try:
+                self.sock.settimeout(orig_timeout)
+            except Exception:
+                pass
+        if payload is None:
+            return None
         msg = json.loads(payload.decode("utf-8"))
         self.note_server_message(msg)
         return msg
@@ -1072,7 +682,7 @@ class RealLiveClient:
         self.ready = False
         if self.sock is not None:
             try:
-                self._send_frame(0x8, b"")
+                self._send_frame(WS_OP_CLOSE, b"")
             except Exception:
                 pass
             try:

@@ -18,9 +18,9 @@ import math
 import struct
 from collections import deque
 
-from dsp import dither_frame, frame_rms, pcm_samples as _samples
-
-FRAME_SAMPLES = 320
+from dsp import (dither_frame, frame_rms, pcm_samples as _samples,
+                 FRAME_SAMPLES, TONE_RMS_MIN, TONE_CREST_MAX, TONE_CONC_MIN,
+                 TONE_FREQ_BANDS, spectral_concentration, is_tone_frame)
 
 # --- パラメータ根拠 (test-call4-user.wav 実測) ---
 # 呼出音区間: RMS 6700〜8000、クレストファクタ (peak/RMS) 約2.3、
@@ -37,14 +37,6 @@ SPEECH_RMS_MIN = 60         # 発話とみなす最小RMS (無音は~0〜3)
                             # job=12 (SCO目標6) は発話フレーム中央値RMS約390、
                             # 静かな相手・子音は100未満もありうるため180から下げる。
                             # 呼出音はトーン判定+解放保留ガードで弾く
-TONE_RMS_MIN = 40           # 呼出音も音量低下で小さくなるため発話閾値より下に置く
-                            # (トーン判定を先に効かせ、呼出音で解放しない)
-TONE_CREST_MAX = 2.6        # 純音は1.41、実測呼出音1.5〜2.3、発話2.0〜5.4
-TONE_CONC_MIN = 0.45        # 実測呼出音0.45〜0.66、発話は概ね0.44以下
-# ピーク周波数が決め手: 呼出音は400Hz/880Hzに固定、発話は基本周波数
-# 150Hz付近や450Hz付近を変動する。150Hz集中の発話フレームを
-# トーンと誤判定しないよう周波数帯で限定する。
-TONE_FREQ_BANDS = ((350, 450), (800, 950))
 GATE_SPEECH_FRAMES = 8      # 直近12フレーム中8フレーム発話で解放 (160ms)
 GATE_WINDOW = 12
 # LINE (external) 用: 2026-12-20 line-call-user.wav 実測。LINE呼出メロディは
@@ -79,47 +71,7 @@ SOFT_CLIP = 24000           # これを超えたらtanhで滑らかに圧縮
 HARD_LIMIT = 31000
 
 
-# DFTビン (50Hz刻み、100〜2000Hz) の三角関数表。トーン判定用。
-_BINS = list(range(2, 41))
-_COS = {b: [math.cos(2 * math.pi * b * i / FRAME_SAMPLES)
-            for i in range(FRAME_SAMPLES)] for b in _BINS}
-_SIN = {b: [math.sin(2 * math.pi * b * i / FRAME_SAMPLES)
-            for i in range(FRAME_SAMPLES)] for b in _BINS}
-_HANN = [0.5 - 0.5 * math.cos(2 * math.pi * i / (FRAME_SAMPLES - 1))
-         for i in range(FRAME_SAMPLES)]
-
-
-def spectral_concentration(samples):
-    """最大DFTビンの電力が全電力に占める割合 (0〜1)。純音ほど高い。"""
-    if len(samples) != FRAME_SAMPLES:
-        return 0.0, 0
-    windowed = [s * h for s, h in zip(samples, _HANN)]
-    total = sum(s * s for s in windowed)
-    if total <= 0:
-        return 0.0, 0
-    best_power, best_bin = 0.0, 0
-    for b in _BINS:
-        re = sum(s * c for s, c in zip(windowed, _COS[b]))
-        im = sum(s * c for s, c in zip(windowed, _SIN[b]))
-        power = re * re + im * im
-        if power > best_power:
-            best_power, best_bin = power, b
-    # Parseval: 正周波数側の電力合計 ≒ FRAME_SAMPLES * total / 2
-    conc = best_power / (FRAME_SAMPLES * total / 2)
-    return conc, best_bin * 50
-
-
-def is_tone_frame(samples, rms):
-    """呼出音等の純音フレームか。発話を誤判定しないよう複合条件。"""
-    if rms < TONE_RMS_MIN:
-        return False
-    peak = max(abs(s) for s in samples)
-    if peak / rms > TONE_CREST_MAX:
-        return False
-    conc, freq = spectral_concentration(samples)
-    if conc < TONE_CONC_MIN:
-        return False
-    return any(lo <= freq <= hi for lo, hi in TONE_FREQ_BANDS)
+# DFT表・spectral_concentration・is_tone_frame は dsp.py へ移設 (再エクスポート)。
 
 
 def is_speech_frame(samples, rms):

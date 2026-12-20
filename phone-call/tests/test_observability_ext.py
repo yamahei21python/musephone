@@ -3,7 +3,8 @@ import tempfile
 import unittest
 from unittest import mock
 
-import helpers  # noqa: F401
+import helpers
+from helpers import FakeLink
 import observability
 import pi_bridge
 
@@ -25,14 +26,6 @@ mSignalStrength=SignalStrength: level=3 asu=14 -89 dBm
 mServiceState={mVoiceRegState=0(IN_SERVICE), mNetworkType=LTE, ...}
 mCallState=2
 """
-
-
-class FakeLink:
-    def __init__(self):
-        self.ctrl = []
-
-    def send_ctrl(self, obj):
-        self.ctrl.append(obj)
 
 
 class TestParseTelecomEnd(unittest.TestCase):

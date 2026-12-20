@@ -20,7 +20,13 @@ import sys
 from test_call import Orchestrator
 from pi_ssh import ssh_base
 
-SSH = ssh_base(timeout=25, strict=True, batch=True, use_proxy=True)
+REMOTE_DIR = "~/musephone-call"
+SSH_TIMEOUT = 180
+
+
+def _ssh_cmd():
+    """SSHコマンドを遅延生成する (import時の環境変数評価を避ける)。"""
+    return ssh_base(timeout=25, strict=True, batch=True, use_proxy=True)
 
 
 def line_dial(log):
@@ -29,10 +35,10 @@ def line_dial(log):
         raise RuntimeError("LINE_FRIEND_NAME 未設定")
     remote = (
         f"LINE_FRIEND_NAME={shlex.quote(name)} "
-        "python3 ~/musephone-call/line_dial_pi.py")
+        f"python3 {REMOTE_DIR}/line_dial_pi.py")
     r = subprocess.run(
-        SSH + [remote],
-        capture_output=True, text=True, timeout=180)
+        _ssh_cmd() + [remote],
+        capture_output=True, text=True, timeout=SSH_TIMEOUT)
     log("line_dial_pi", (r.stdout + r.stderr).strip()[-300:])
     if r.returncode != 0 or "LINE_VOICE_CALL_TAPPED" not in r.stdout:
         raise RuntimeError("line dial pi failed")

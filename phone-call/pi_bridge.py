@@ -38,17 +38,16 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from relay import OpusCodec, FRAME_SAMPLES
-from wire import FrameChannel, TYPE_AUDIO
+from wire import FrameChannel, TYPE_AUDIO, BATCH_FRAMES
 from event_log import EventLog, sanitize
 from metrics import JitterEstimator, TimingTracker
 from observability import SystemSampler
 import bt
-import bt_control  # noqa: F401 (BT高レベル操作、precheck経由で使用)
 import volume_control as _volume_control
 import android as _android
 import precheck as _precheck
 from bt import (  # noqa: F401 (再エクスポート)
-    BluezNodes, bluez_nodes, card_profile, wpctl_set_profile,
+    BluezNodes, bluez_nodes, card_profile,
     bt_connected, connected_mac,
     bt_disconnect, set_discoverable_pairable, recover_controller,
     _node_center, parse_tap_target, xperia_tap_connect, go_home,
@@ -147,8 +146,6 @@ def run_precheck(bridge):
 
 
 class Bridge:
-    _rec_restart_lock = threading.Lock()
-
     def __init__(self, link, prebuffer_frames=25, token=None,
                  raw_dir=None, capture_btmon=False):
         self._rec_restart_lock = threading.Lock()
@@ -417,7 +414,7 @@ class Bridge:
                 self.user_raw.write(frame)
                 self.stats["user_frames"] += 1
                 batch.append(self.enc.encode(frame))
-                if len(batch) >= 5:
+                if len(batch) >= BATCH_FRAMES:
                     try:
                         self.link.send_batch(TYPE_AUDIO, batch)
                     except Exception as e:
@@ -690,10 +687,11 @@ class Bridge:
                 self._sync_audio(sink, source)
                 state = self.state
                 if state != last_state and state is not None:
-                    if state == 2:
+                    if state == _android.CALL_STATE_OFFHOOK:
                         self.timing.mark("offhook", self.now())
                         _android.android_snapshot_async(self, "offhook")
-                    elif state == 0 and last_state == 2:
+                    elif (state == _android.CALL_STATE_IDLE
+                          and last_state == _android.CALL_STATE_OFFHOOK):
                         self.timing.mark("call_idle", self.now())
                         self._call_end_snapshot_async("call_idle")
                     log("call_state:", state)
@@ -707,7 +705,8 @@ class Bridge:
                                   and self.play_sink == sink
                                   and self.rec_source == source)
                 if volume_control_should_run(
-                        self.dialed, 2 if self.external else state,
+                        self.dialed,
+                        _android.CALL_STATE_OFFHOOK if self.external else state,
                         have_fresh, self._volume_control_done):
                     self._volume_control_done = True
                     self.timing.mark("volume_control_start", self.now())

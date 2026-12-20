@@ -4,16 +4,9 @@ import tempfile
 import unittest
 from unittest import mock
 
-import helpers  # noqa: F401
+import helpers
+from helpers import make_bridge
 import pi_bridge
-
-
-class FakeLink:
-    def __init__(self):
-        self.ctrl = []
-
-    def send_ctrl(self, obj):
-        self.ctrl.append(obj)
 
 
 class FakeStdout:
@@ -35,11 +28,6 @@ class FakeProc:
 
     def terminate(self):
         pass
-
-
-def make_bridge(tmp):
-    return pi_bridge.Bridge(link=FakeLink(), token="secret-token",
-                            raw_dir=tmp)
 
 
 def read_events(b):

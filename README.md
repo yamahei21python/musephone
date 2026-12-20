@@ -16,7 +16,7 @@ Tailscale tailnet, plus a phone-style voice conversation system on top of it
 
 ## 構成
 
-2つのサブシステムは独立して動くが、後者が前者の上に乗っている。
+3つのサブシステムは独立して動くが、phone-call は dedicated-phone の上に乗り、voice-conversation は別系統。
 
 ```
 ┌─ dedicated-phone/ ───────────────────────────────────────────┐
@@ -24,10 +24,17 @@ Tailscale tailnet, plus a phone-style voice conversation system on top of it
 │    ↑ ADB over Tailscale                                      │
 │    │   adb は HTTP CONNECT を話せないので、TCP フォワーダが    │
 │    │   127.0.0.1:15555 → tailnet プロキシ(3130) → 端末:5555   │
-│  [VM] phone.py / forwarder.py / watchdog.py                   │
+│  [VM] phone-bridge/phone.py / forwarder.py / watchdog.py      │
 │    ├ 画面の読み取りは OCR ではなく uiautomator dump            │
 │    ├ 操作できるアプリは許可リスト制（X / 設定 / Tailscale）    │
 │    └ 操作数と時間の上限で自動停止（AUTO-STOP）                 │
+└──────────────────────────────────────────────────────────────┘
+
+┌─ phone-call/ ────────────────────────────────────────────────┐
+│  店舗 ←povo音声通話→ Xperia ←BT HFP(SCO)/USB ADB→ Raspberry Pi │
+│    ├ Pi: pi_bridge.py 常駐（SCO録音/再生、発信、BT再接続）      │
+│    └ VM: test_call.py / store_call.py / gemini_live.py         │
+│         （Opus中継・Gemini Live・会話制御・ジョブ管理）         │
 └──────────────────────────────────────────────────────────────┘
 
 ┌─ voice-conversation/ ────────────────────────────────────────┐
@@ -49,7 +56,8 @@ Tailscale tailnet, plus a phone-style voice conversation system on top of it
 
 | パス | 内容 |
 |---|---|
-| `dedicated-phone/` | ADB 越しの端末操作。`phone.py`（操作）、`forwarder.py`（CONNECT 中継）、`watchdog.py`（監視）、`posts_lib.py` / `x_search.py`（X の収集） |
+| `dedicated-phone/phone-bridge/` | ADB 越しの端末操作。`phone.py`（操作）、`forwarder.py`（CONNECT 中継）、`watchdog.py`（監視）、`posts_lib.py` / `x_search.py`（X の収集） |
+| `phone-call/` | 専用端末を「電話」として使う音声会話システム。`README.md` にモジュール構成・セットアップ、`DESIGN.md` に設計、`docs/decisions.md` に実測根拠 |
 | `voice-conversation/voice-system/` | 音声会話の本体。`queue_server.py`（台帳）、`relay/relay.py`（端末側の中継）、`client.html`（通話クライアント）、`voice_worker.py`（STT＋相槌） |
 | `voice-conversation/live-test/` | Gemini Live の挙動を確かめた使い捨てプローブ群。設計判断の根拠がここにある |
 | `voice-conversation/stt-test/` | STT のベンチマーク |

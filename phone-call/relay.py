@@ -16,14 +16,13 @@ import struct
 import threading
 import time
 
+from dsp import SAMPLE_RATE, FRAME_MS, FRAME_SAMPLES
+
 MAGIC = b"MP"
 VERSION = 1
 TYPE_AUDIO = 1
 TYPE_BYE = 3
 HEADER = struct.Struct("!2sBBII")
-SAMPLE_RATE = 16000
-FRAME_MS = 20
-FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1000  # 320
 # 実運用は両側とも OpusCodec(bitrate=16000) 指定、DESIGN.mdも16kbps。
 BITRATE = 16000
 

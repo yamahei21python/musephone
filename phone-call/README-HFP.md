@@ -2,16 +2,24 @@
 
 ## 方式の判断
 - Pi = HFP Hands-Free (HF、ヘッドセット役)、Xperia = Audio Gateway (AG)。
-- PipeWire native backend はSCO音声を提供する（ATは最小限）。
-  発信・切断・DTMFはADB（call.py）で行うので、oFonoは原則不要。
+- 発信・切断・DTMFはADB（call.py）で行い、oFonoは通話制御に使わない。
+- 現行 `51-musephone-hfp.conf` は `bluez5.hfphsp-backend = "ofono"` を設定済み
+  （2026-12-20 A/B: native の transport 再生成 race 回避。oFono 2.16導入。
+  backend 選択は設定ファイルのみでコード分岐なし）。
+  `bluez5.roles = [ hfp_hf ]`、`enable-msbc = false`（CVSD固定）。
+- headless構成では `ofono-musephone.conf` を `/etc/dbus-1/system.d/` に配置し、
+  WirePlumber実行ユーザーの HandsfreeAudioAgent 登録を許可する
+  （無いと Xperia発 eSCO を "Reject SCO: Agent not registered" で拒否）。
+- ロールバック: backend を native に戻し wireplumber 再起動 + ofono 停止。
   出典: WirePlumber公式ドキュメント（bluez5.roles既定にhfp_hf含む、
   hfphsp-backend既定native）https://pipewire.pages.freedesktop.org/wireplumber/daemon/configuration/bluetooth.html
-- 音声が取れない場合の次候補: `bluez5.hfphsp-backend = ofono` + ofono導入。
 
 ## 手順（Phase 2、本人のスマホ操作あり）
-1. 回線が速い時に導入（新規約53パッケージ、128kbpsでは重い）:
-   `sudo apt install pipewire wireplumber libspa-0.2-bluetooth`
+1. 回線が速い時に導入（pipewire一式で新規約53パッケージ、128kbpsでは重い）:
+   `sudo apt install pipewire wireplumber libspa-0.2-bluetooth ofono`
 2. `51-musephone-hfp.conf` を `~/.config/wireplumber/wireplumber.conf.d/` へ配置。
+   `ofono-musephone.conf` を `/etc/dbus-1/system.d/` へ配置し、policy の
+   user 名を WirePlumber 実行ユーザーに置換。dbus reload + ofono/wireplumber 再起動。
 3. ユーザーサービス起動: `systemctl --user enable --now pipewire wireplumber`
    （headless常駐なら `loginctl enable-linger pi-user` も検討）
 4. ペアリング（本人操作）: Piを discoverable にし、XperiaのBluetooth設定から

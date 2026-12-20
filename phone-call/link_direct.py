@@ -14,12 +14,27 @@ import socket
 import urllib.parse
 
 PI_HOST = os.environ.get("MUSEPHONE_PI_HOST", "100.64.0.1")
+DEFAULT_PROXY_PORT = 3130
+
+
+def _proxy_url():
+    """HTTPS_PROXY を解析して返す。未設定・不正は明確な RuntimeError。"""
+    url = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+    if not url:
+        raise RuntimeError(
+            "HTTPS_PROXY が未設定: CONNECTプロキシURL "
+            "(例 http://127.0.0.1:3130) を設定すること")
+    u = urllib.parse.urlparse(url)
+    if not u.hostname:
+        raise RuntimeError(f"HTTPS_PROXY のURLにホスト名がない: {url!r}")
+    return u
 
 
 def connect_direct(host=PI_HOST, port=19001, timeout=30):
     """プロキシCONNECT経由で host:port へTCP接続し socket を返す。"""
-    u = urllib.parse.urlparse(os.environ["HTTPS_PROXY"])
-    s = socket.create_connection((u.hostname, 3130), timeout=timeout)
+    u = _proxy_url()
+    proxy_port = u.port or DEFAULT_PROXY_PORT
+    s = socket.create_connection((u.hostname, proxy_port), timeout=timeout)
     lines = [f"CONNECT {host}:{port} HTTP/1.1", f"Host: {host}:{port}"]
     if u.username:
         cred = base64.b64encode(

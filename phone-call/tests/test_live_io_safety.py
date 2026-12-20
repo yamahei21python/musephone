@@ -226,6 +226,15 @@ class TestRecvJsonResume(unittest.TestCase):
         self.assertGreaterEqual(elapsed, 0.03)
         self.assertLess(elapsed, 0.5)
 
+    def test_socket_timeout_restored_after_recv(self):
+        frame = make_frame(0x1, json.dumps({"ok": True}).encode())
+        sock = FakeSock([frame])
+        sock.timeout = 20
+        c = RealLiveClient(JOB)
+        c.sock = sock
+        self.assertEqual(c.recv_json(timeout=1), {"ok": True})
+        self.assertEqual(sock.timeout, 20)
+
 
 class TestIoLockSerialization(unittest.TestCase):
     def test_send_waits_while_lock_held(self):

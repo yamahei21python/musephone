@@ -9,15 +9,14 @@ import time
 import unittest
 from unittest import mock
 
-import helpers  # noqa: F401
+import helpers
+from helpers import FakeLive
 
 import report
 import test_call
 
 JOB = {"store": "サンプル薬局中央店", "purpose": "在庫確認",
        "questions": ["在庫と値段"]}
-
-_TIMEOUT = object()
 
 
 def wait_until(pred, timeout=5.0):
@@ -57,45 +56,6 @@ def close_orch(orch):
         os.remove(orch.elog.path)
     except OSError:
         pass
-
-
-class FakeLive:
-    def __init__(self, job=None, resumption_handle=None, gate=None,
-                 on_close=None, recv_result=_TIMEOUT):
-        self.resumption_handle = resumption_handle
-        self.sent_audio = []
-        self.sent_turns = []
-        self.close_info = None
-        self.closed = False
-        self.gate = gate
-        self.on_close = on_close
-        self.recv_result = recv_result
-        self.recv_entered = threading.Event()
-
-    def connect(self, timeout=20):
-        return {"setupComplete": {}}
-
-    def send_audio(self, pcm):
-        self.sent_audio.append(pcm)
-        return True
-
-    def send_client_turn(self, text):
-        self.sent_turns.append(text)
-
-    def recv_json(self, timeout=None):
-        self.recv_entered.set()
-        if self.gate is not None:
-            self.gate.wait(2)
-        else:
-            threading.Event().wait(0.02)
-        if self.recv_result is _TIMEOUT:
-            raise TimeoutError
-        return self.recv_result
-
-    def close(self):
-        self.closed = True
-        if self.on_close is not None:
-            self.on_close()
 
 
 class TestLiveKeepalive(unittest.TestCase):

@@ -6,6 +6,7 @@ pi_bridge.Bridge.on_ctrl の cmd=="precheck" から呼ばれる。
 BTリセット自体は bt_control.BtControl (再利用モジュール) 経由で実行する。
 """
 from bt_control import BtControl
+import android
 
 
 def run_precheck(bridge, deps):
@@ -38,8 +39,8 @@ def run_precheck(bridge, deps):
     # (2026-12-20 store-call-3)。通話中 (state!=0) は切らない。
     # リセット失敗時は発信中止 (fail-safe)。
     reset = {"residual_before": has_sco_nodes(sink, source),
-             "action": "none", "ok": state == 0}
-    if state == 0:
+             "action": "none", "ok": state == android.CALL_STATE_IDLE}
+    if state == android.CALL_STATE_IDLE:
         reset = BtControl(
             get_mac=connected_mac, disconnect=bt_disconnect,
             set_discoverable=set_discoverable_pairable,
@@ -73,7 +74,7 @@ def run_precheck(bridge, deps):
     result["ok"] = bool(result["bt_connected"]
                         and result["card_present"]
                         and result["card_profile"] == "audio-gateway"
-                        and result["call_state"] == 0
+                        and result["call_state"] == android.CALL_STATE_IDLE
                         and reset["ok"]
                         and not result["residual_nodes"])
     bridge.timing.mark("precheck_end", bridge.now())

@@ -48,6 +48,24 @@ def _adb(adb_fn, *args, timeout=30):
     return adb(*args, timeout=timeout)
 
 
+def _adb_run(adb_fn, args, timeout=30, text=True):
+    """adb 実行の共通経路。adb_fn 注入時はそれを呼ぶ。
+
+    戻り値: adb_fn 時はその戻り値、未指定時は subprocess.CompletedProcess。
+    """
+    if adb_fn is not None:
+        return adb_fn(*args)
+    kw = {"capture_output": True, "timeout": timeout}
+    if text:
+        kw["text"] = True
+    return subprocess.run(["adb"] + list(args), **kw)
+
+
+def adb_exec(*args, timeout=30, text=False):
+    """adb を実行し CompletedProcess を返す (rc・バイト列が必要な経路用)。"""
+    return _adb_run(None, args, timeout=timeout, text=text)
+
+
 def home(sleep=None, log=None, adb_fn=None, wait_s=0.5):
     """Xperiaをホーム画面へ戻す (keyevent 3 + wait)。
 
@@ -57,9 +75,8 @@ def home(sleep=None, log=None, adb_fn=None, wait_s=0.5):
     sleep = sleep or time.sleep
     try:
         if adb_fn is None:
-            r = subprocess.run(
-                ["adb", "shell", "input", "keyevent", str(HOME_KEYEVENT)],
-                capture_output=True, text=True, timeout=10)
+            r = adb_exec("shell", "input", "keyevent", str(HOME_KEYEVENT),
+                         timeout=10, text=True)
             rc = r.returncode
         else:
             adb_fn("shell", "input", "keyevent", str(HOME_KEYEVENT))
@@ -78,9 +95,8 @@ def send_keyevent(code, timeout=10, adb_fn=None):
     """input keyevent を送る (rc を返す)。"""
     if adb_fn is not None:
         return adb_fn("shell", "input", "keyevent", str(code))
-    r = subprocess.run(["adb", "shell", "input", "keyevent", str(code)],
-                       capture_output=True, timeout=timeout)
-    return r.returncode
+    return adb_exec("shell", "input", "keyevent", str(code),
+                    timeout=timeout).returncode
 
 
 def dump_xml(adb_fn=None):
@@ -154,21 +170,23 @@ def start_activity(action, adb_fn=None, timeout=15):
                 timeout=timeout)
 
 
-def force_stop(package, timeout=10):
+def force_stop(package, timeout=10, adb_fn=None):
     """アプリを am force-stop で強制終了する (rc を返す)。"""
-    r = subprocess.run(
-        ["adb", "shell", "am", "force-stop", str(package)],
-        capture_output=True, timeout=timeout)
-    return r.returncode
+    if adb_fn is not None:
+        return adb_fn("shell", "am", "force-stop", str(package))
+    return adb_exec("shell", "am", "force-stop", str(package),
+                    timeout=timeout).returncode
 
 
-def screenshot(path, timeout=30):
+def screenshot(path, timeout=30, adb_fn=None):
     """adb exec-out screencap -p のPNGバイトを path へ保存する。"""
-    r = subprocess.run(["adb", "exec-out", "screencap", "-p"],
-                       capture_output=True, timeout=timeout)
-    if r.returncode != 0:
-        raise RuntimeError(f"screencap failed rc={r.returncode}")
-    data = r.stdout
+    if adb_fn is not None:
+        data = adb_fn("exec-out", "screencap", "-p")
+    else:
+        r = adb_exec("exec-out", "screencap", "-p", timeout=timeout)
+        if r.returncode != 0:
+            raise RuntimeError(f"screencap failed rc={r.returncode}")
+        data = r.stdout
     if isinstance(data, str):
         data = data.encode()
     d = os.path.dirname(os.path.abspath(path))

@@ -34,16 +34,11 @@ import android
 
 
 def sco_current_index(volumes):
-    """volumes スナップショットから bt_sco 現在値を返す (純粋関数)。
+    """volumes スナップショットから bt_sco 現在値を返す (android側へ委譲)。
 
     読めなければ None。
     """
-    try:
-        sco = (volumes or {}).get("STREAM_BLUETOOTH_SCO") or {}
-        current = (sco.get("current") or {}).get("bt_sco")
-        return int(current) if current is not None else None
-    except Exception:
-        return None
+    return android.sco_current_value(volumes)
 
 
 class ScoVolumeControl:
@@ -133,7 +128,7 @@ def main(argv=None, control=None, get_call_state=None):
         print(f"{args.command} は音量を変更します。実行するには --yes、"
               "計画確認は --dry-run を付けてください。", file=sys.stderr)
         return 2
-    elif not args.force and call_state() != 2:
+    elif not args.force and call_state() != android.CALL_STATE_OFFHOOK:
         print("通話中 (call_state=2) ではないため中止しました。"
               "通話外の音量キーは MUSIC 音量を変えるだけです。"
               "意図的なら --force。", file=sys.stderr)

@@ -8,23 +8,9 @@ import tempfile
 import unittest
 from unittest import mock
 
-import helpers  # noqa: F401
+import helpers
+from helpers import make_xml
 import android_control as ac
-
-
-def make_xml(items):
-    """[(text, desc, bounds, rid), ...] -> uiautomator XML。"""
-    out = ["<hierarchy>"]
-    for item in items:
-        text, desc, bounds = item[:3]
-        rid = item[3] if len(item) > 3 else ""
-        x1, y1, x2, y2 = bounds
-        out.append(
-            f'<node text="{text}" content-desc="{desc}" '
-            f'resource-id="{rid}" '
-            f'bounds="[{x1},{y1}][{x2},{y2}]" />')
-    out.append("</hierarchy>")
-    return "".join(out)
 
 
 class TestParseNodes(unittest.TestCase):

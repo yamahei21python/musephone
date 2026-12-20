@@ -2,12 +2,11 @@
 import json
 import os
 import socket
-import sys
 import threading
 import time
 import unittest
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import helpers  # noqa: F401
 import wire
 from relay import LEN, pack_frame, unpack_frame
 

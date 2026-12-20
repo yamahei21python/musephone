@@ -9,10 +9,24 @@ import ctypes
 import ctypes.util
 import os
 
-SAMPLE_RATE = 16000
-FRAME_MS = 20
-FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1000  # 320
+from dsp import SAMPLE_RATE, FRAME_MS, FRAME_SAMPLES
+
+# 注意: ここは 24000 のまま残す。DESIGN.md の 16kbps と不一致だが、
+# 実通話の既定値として使われてきたため変更しない (稼働箇所は
+# OpusCodec(bitrate=16000) を明示)。relay.BITRATE=16000 とは別物。
 BITRATE = 24000
+
+# libopus 定数 (値は opus_defines.h 準拠)
+OPUS_APPLICATION_VOIP = 2048
+OPUS_SET_BITRATE = 4002
+OPUS_SET_INBAND_FEC = 4012
+OPUS_SET_PACKET_LOSS_PERC = 4014
+OPUS_FEC_ENABLE = 1
+OPUS_PACKET_LOSS_PERC = 10
+OPUS_CHANNELS_MONO = 1
+OPUS_OK = 0
+OPUS_DECODE_NO_FEC = 0
+MAX_OPUS_FRAME_BYTES = 4000
 
 LIB_ENV_VAR = "MUSEPHONE_OPUS_LIB"
 LIB_CANDIDATES = ("libopus.so.0", "libopus.so", "libopus.0.dylib", "libopus.dylib")
@@ -72,26 +86,29 @@ class OpusCodec:
         lib.opus_encoder_create.restype = ctypes.c_void_p
         lib.opus_decoder_create.restype = ctypes.c_void_p
         err = ctypes.c_int(0)
-        # OPUS_APPLICATION_VOIP = 2048, channels=1
-        self.enc = lib.opus_encoder_create(SAMPLE_RATE, 1, 2048, ctypes.byref(err))
-        if err.value != 0 or not self.enc:
+        # OPUS_APPLICATION_VOIP, channels=1
+        self.enc = lib.opus_encoder_create(SAMPLE_RATE, OPUS_CHANNELS_MONO,
+                                           OPUS_APPLICATION_VOIP,
+                                           ctypes.byref(err))
+        if err.value != OPUS_OK or not self.enc:
             raise RuntimeError(f"opus_encoder_create failed: {err.value}")
-        self.dec = lib.opus_decoder_create(SAMPLE_RATE, 1, ctypes.byref(err))
-        if err.value != 0 or not self.dec:
+        self.dec = lib.opus_decoder_create(SAMPLE_RATE, OPUS_CHANNELS_MONO,
+                                           ctypes.byref(err))
+        if err.value != OPUS_OK or not self.dec:
             raise RuntimeError(f"opus_decoder_create failed: {err.value}")
-        # OPUS_SET_BITRATE = 4002
-        lib.opus_encoder_ctl(ctypes.c_void_p(self.enc), 4002, bitrate)
-        # OPUS_SET_INBAND_FEC = 4012, OPUS_SET_PACKET_LOSS_PERC = 4014
-        lib.opus_encoder_ctl(ctypes.c_void_p(self.enc), 4012, 1)
-        lib.opus_encoder_ctl(ctypes.c_void_p(self.enc), 4014, 10)
+        lib.opus_encoder_ctl(ctypes.c_void_p(self.enc), OPUS_SET_BITRATE, bitrate)
+        lib.opus_encoder_ctl(ctypes.c_void_p(self.enc), OPUS_SET_INBAND_FEC,
+                             OPUS_FEC_ENABLE)
+        lib.opus_encoder_ctl(ctypes.c_void_p(self.enc),
+                             OPUS_SET_PACKET_LOSS_PERC, OPUS_PACKET_LOSS_PERC)
 
     def encode(self, pcm: bytes) -> bytes:
         """PCM s16le 20ms (640byte) -> Opusフレーム"""
         assert len(pcm) == FRAME_SAMPLES * 2, len(pcm)
-        out = ctypes.create_string_buffer(4000)
+        out = ctypes.create_string_buffer(MAX_OPUS_FRAME_BYTES)
         n = self.lib.opus_encode(ctypes.c_void_p(self.enc),
                                  ctypes.c_char_p(pcm), FRAME_SAMPLES,
-                                 out, 4000)
+                                 out, MAX_OPUS_FRAME_BYTES)
         if n < 0:
             raise RuntimeError(f"opus_encode failed: {n}")
         return out.raw[:n]
@@ -102,12 +119,12 @@ class OpusCodec:
         if payload is None:
             n = self.lib.opus_decode(ctypes.c_void_p(self.dec), None, 0,
                                      ctypes.cast(out, ctypes.POINTER(ctypes.c_int16)),
-                                     FRAME_SAMPLES, 0)
+                                     FRAME_SAMPLES, OPUS_DECODE_NO_FEC)
         else:
             n = self.lib.opus_decode(ctypes.c_void_p(self.dec),
                                      ctypes.c_char_p(payload), len(payload),
                                      ctypes.cast(out, ctypes.POINTER(ctypes.c_int16)),
-                                     FRAME_SAMPLES, 0)
+                                     FRAME_SAMPLES, OPUS_DECODE_NO_FEC)
         if n < 0:
             raise RuntimeError(f"opus_decode failed: {n}")
         return out.raw[:n * 2]
@@ -133,6 +150,7 @@ class PcmMockCodec:
 
 
 def make_codec():
+    """libopusを優先し、利用不可時はPCMモックへフォールバックする。"""
     try:
         return OpusCodec()
     except (OSError, RuntimeError):

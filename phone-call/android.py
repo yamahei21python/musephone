@@ -4,17 +4,21 @@ pi_bridge.py から分離した Android 責務モジュール (stdlib のみ)。
 音量制御の実測コメントは元の pi_bridge.py からそのまま移設。
 """
 import re
-import subprocess
 import threading
 import time
 
 import android_control
 
+CALL_STATE_IDLE = 0
+CALL_STATE_RINGING = 1
+CALL_STATE_OFFHOOK = 2
+
 
 def call_state():
     try:
-        out = subprocess.run(["adb", "shell", "dumpsys", "telephony.registry"],
-                             capture_output=True, text=True, timeout=5).stdout
+        out = android_control.adb_exec(
+            "shell", "dumpsys", "telephony.registry",
+            timeout=5, text=True).stdout
     except Exception:
         return None
     states = [int(x) for x in re.findall(r"mCallState=(\d+)", out)]
@@ -90,17 +94,34 @@ def parse_stream_volumes(text):
     return out
 
 
-def android_audio_volumes(run=subprocess.run):
+def sco_current_value(volumes):
+    """volumes スナップショットの STREAM_BLUETOOTH_SCO bt_sco 現在値。
+
+    読めなければ None。
+    """
+    try:
+        sco = (volumes or {}).get("STREAM_BLUETOOTH_SCO") or {}
+        current = (sco.get("current") or {}).get("bt_sco")
+        return int(current) if current is not None else None
+    except Exception:
+        return None
+
+
+def android_audio_volumes(run=None):
     """dumpsys audio の実音量スナップショット (失敗時は error)。"""
     try:
-        r = run(["adb", "shell", "dumpsys", "audio"],
-                capture_output=True, text=True, timeout=15)
+        if run is None:
+            r = android_control.adb_exec(
+                "shell", "dumpsys", "audio", timeout=15, text=True)
+        else:
+            r = run(["adb", "shell", "dumpsys", "audio"],
+                    capture_output=True, text=True, timeout=15)
         return parse_stream_volumes(r.stdout)
     except Exception as e:
         return {"error": f"{type(e).__name__}: {e}"}
 
 
-def send_volume_keys(plan, run=subprocess.run,
+def send_volume_keys(plan, run=None,
                      sleep=time.sleep, interval_s=0.05):
     """音量キー計画 [(keyevent, 回数), ...] を順に送る。rc のリスト。"""
     rcs = []
@@ -108,9 +129,14 @@ def send_volume_keys(plan, run=subprocess.run,
     sent = 0
     for keyevent, presses in plan:
         for _ in range(presses):
-            r = run(["adb", "shell", "input", "keyevent",
-                     str(keyevent)],
-                    capture_output=True, text=True, timeout=10)
+            if run is None:
+                r = android_control.adb_exec(
+                    "shell", "input", "keyevent", str(keyevent),
+                    timeout=10, text=True)
+            else:
+                r = run(["adb", "shell", "input", "keyevent",
+                         str(keyevent)],
+                        capture_output=True, text=True, timeout=10)
             rcs.append(r.returncode)
             sent += 1
             if sent < total:
@@ -118,7 +144,7 @@ def send_volume_keys(plan, run=subprocess.run,
     return rcs
 
 
-def send_volume_down(presses=SCO_VOLUME_MAX_PRESSES, run=subprocess.run,
+def send_volume_down(presses=SCO_VOLUME_MAX_PRESSES, run=None,
                      sleep=time.sleep, interval_s=0.05):
     """音量キー (VOLUME_DOWN) を presses 回送る。戻り値: rc のリスト。"""
     return send_volume_keys([(VOLUME_DOWN_KEYEVENT, presses)],
@@ -133,15 +159,11 @@ def volume_key_plan(before, target=SCO_VOLUME_TARGET_INDEX):
     最小0へ頭打ちさせてから上げtarget回で確定させる。
     戻り値: [(keyevent, 回数), ...] (回数0の段は含めない)。
     """
-    try:
-        sco = (before or {}).get("STREAM_BLUETOOTH_SCO") or {}
-        current = (sco.get("current") or {}).get("bt_sco")
-        if current is None:
-            raise ValueError("current unknown")
-        diff = int(current) - target
-    except Exception:
+    current = sco_current_value(before)
+    if current is None:
         return [(VOLUME_DOWN_KEYEVENT, SCO_VOLUME_MAX_PRESSES),
                 (VOLUME_UP_KEYEVENT, target)]
+    diff = current - target
     if diff > 0:
         return [(VOLUME_DOWN_KEYEVENT,
                  min(SCO_VOLUME_MAX_PRESSES, diff))]
@@ -178,7 +200,7 @@ def ensure_hangup(dialed, call_state, hangup_fn, log=None):
     if not dialed:
         return
     state = call_state()
-    if state != 0:
+    if state != CALL_STATE_IDLE:
         if log:
             log("ensure_hangup: call_state=", state)
         hangup_fn()
@@ -204,5 +226,5 @@ def volume_control_should_run(dialed, state, have_fresh_nodes, already_done):
     recorder/player起動済みのときだけ1回。通話外で音量キーを送ると
     MUSIC音量が下がるだけなので、条件を満たすまで送らない。
     """
-    return bool(dialed and state == 2 and have_fresh_nodes
+    return bool(dialed and state == CALL_STATE_OFFHOOK and have_fresh_nodes
                 and not already_done)

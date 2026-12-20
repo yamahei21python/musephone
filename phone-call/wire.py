@@ -9,9 +9,8 @@ import json
 import threading
 import time
 
-from relay import pack_frame, unpack_frame, LEN
+from relay import pack_frame, unpack_frame, LEN, TYPE_AUDIO
 
-TYPE_AUDIO = 1
 TYPE_CTRL = 10
 BATCH_FRAMES = 5  # 100msバッチ (20msフレーム×5)
 
