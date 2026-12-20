@@ -536,7 +536,7 @@ class RealLiveClient:
         return self._next_message(sliced=False)
 
     # ---- public API ----
-    def _ws_handshake(self, timeout):
+    def _ws_handshake(self):
         key = base64.b64encode(os.urandom(16)).decode()
         lines = [
             f"GET {LIVE_PATH} HTTP/1.1",
@@ -577,7 +577,7 @@ class RealLiveClient:
     def connect(self, timeout=20):
         self.sock = self._open_tls(timeout)
         self.sock.settimeout(timeout)
-        self._ws_handshake(timeout)
+        self._ws_handshake()
         msg = self._await_setup(timeout)
         self.ready = True
         self.connected_at = time.monotonic()

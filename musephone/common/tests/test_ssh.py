@@ -1,6 +1,5 @@
 import os
 import unittest
-from unittest import mock
 
 from musephone.common import ssh
 
