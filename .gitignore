@@ -37,3 +37,13 @@ voice-conversation/REPORT.md
 voice-conversation/v12-decision-brief-draft.md
 voice-conversation/gemini-connector/
 phone-call/musephone.env
+
+# --- テスト・実行時の一時物 -------------------------------------------
+*.jsonl
+*.opus
+*.bak-*
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+recordings/
+tmp-*

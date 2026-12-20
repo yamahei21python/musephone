@@ -11,14 +11,22 @@
 - AUTO-STOP: 通話上限 300秒でセッション側から切断する (SessionController)。
 """
 import base64
+import hashlib
 import json
+import math
+import os
 import re
+import socket
+import ssl
 import struct
 import sys
 import threading
 import time
+import urllib.parse
+import urllib.request
 
 from dsp import resample_24k_to_16k  # 再エクスポート (既存 import 互換)
+from ws_framing import encode_frame, try_take_frame
 
 sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
 
@@ -269,7 +277,6 @@ class MockLiveClient:
 
     def recv_response(self):
         """入力 1 秒分ごとに、応答音声 (24kHz トーン 0.5秒) を 1 つ返す想定の簡易版。"""
-        import math
         samples = [int(8000 * math.sin(2 * math.pi * 440 * i / 24000))
                    for i in range(12000)]
         pcm24 = struct.pack(f"<{len(samples)}h", *samples)
@@ -329,11 +336,9 @@ class RealLiveClient:
         self.goaway = None
 
     def _auth_header(self):
-        import os
         if os.environ.get("MUSEPHONE_GEMINI_SURROGATE"):
             # ローカル運用適応: surrogate経路 (鍵はプロセス内に現れない)。
             # dynamic_credentials は運用環境側モジュールで、repoには含めない。
-            import urllib.request
             from dynamic_credentials import add_surrogate_to_request
             req = urllib.request.Request(f"https://{LIVE_HOST}/")
             add_surrogate_to_request(
@@ -349,10 +354,6 @@ class RealLiveClient:
 
     # ---- transport ----
     def _open_tls(self, timeout):
-        import os
-        import socket
-        import ssl
-        import urllib.parse
         proxy = os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY")
         if proxy:
             p = urllib.parse.urlparse(proxy)
@@ -414,16 +415,6 @@ class RealLiveClient:
             self.goaway = msg["goAway"]
         return upd
 
-    def _read_exact(self, n):
-        with self._io_lock:
-            while len(self._buf) < n:
-                chunk = self.sock.recv(WS_RECV_CHUNK)
-                if not chunk:
-                    raise ConnectionError("connection closed by server")
-                self._buf += chunk
-            out, self._buf = self._buf[:n], self._buf[n:]
-            return out
-
     def _read_until(self, marker):
         with self._io_lock:
             while marker not in self._buf:
@@ -437,19 +428,9 @@ class RealLiveClient:
 
     # ---- websocket framing (RFC6455 client) ----
     def _send_frame(self, opcode, payload: bytes):
-        import os
-        mask = os.urandom(4)
-        header = bytes([WS_FIN_FLAG | opcode])
-        n = len(payload)
-        if n < WS_LEN_EXT16:
-            header += bytes([WS_MASK_FLAG | n])
-        elif n < WS_LEN_EXT16_MAX:
-            header += bytes([WS_MASK_FLAG | WS_LEN_EXT16]) + struct.pack(">H", n)
-        else:
-            header += bytes([WS_MASK_FLAG | WS_LEN_EXT64]) + struct.pack(">Q", n)
-        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        frame = encode_frame(opcode, payload, os.urandom(4))
         with self._io_lock:
-            self.sock.sendall(header + mask + masked)
+            self.sock.sendall(frame)
 
     def _try_take_frame(self):
         """self._buf 先頭の1フレームを解析する。
@@ -458,38 +439,12 @@ class RealLiveClient:
         消費しない (タイムアウトで中断しても次回そのまま再開できる)。
         揃っていれば (fin, opcode, data) を返し1フレーム分消費する。
         """
-        buf = self._buf
-        if len(buf) < 2:
+        result = try_take_frame(self._buf)
+        if result is None:
             return None
-        b0, b1 = buf[0], buf[1]
-        fin = bool(b0 & WS_FIN_FLAG)
-        opcode = b0 & WS_OPCODE_MASK
-        masked = bool(b1 & WS_MASK_FLAG)
-        n = b1 & WS_LEN_MASK
-        pos = 2
-        if n == WS_LEN_EXT16:
-            if len(buf) < pos + 2:
-                return None
-            n = struct.unpack(">H", buf[pos:pos + 2])[0]
-            pos += 2
-        elif n == WS_LEN_EXT64:
-            if len(buf) < pos + 8:
-                return None
-            n = struct.unpack(">Q", buf[pos:pos + 8])[0]
-            pos += 8
-        mask = None
-        if masked:
-            if len(buf) < pos + 4:
-                return None
-            mask = buf[pos:pos + 4]
-            pos += 4
-        if len(buf) < pos + n:
-            return None
-        data = buf[pos:pos + n]
-        if mask:
-            data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
-        self._buf = buf[pos + n:]
-        return fin, opcode, data
+        frame, rest = result
+        self._buf = rest
+        return frame
 
     def _fill_buf(self):
         """ソケットから1回recvしてバッファに追加する (既存のソケットtimeout準拠)。"""
@@ -507,7 +462,6 @@ class RealLiveClient:
         self._buf は保持され次回再開できる。
         sliced=False: ロック保持のままブロッキング受信 (_recv_frame 用)。
         """
-        import socket
         while True:
             with self._io_lock:
                 frame = self._try_take_frame()
@@ -562,8 +516,6 @@ class RealLiveClient:
 
     # ---- public API ----
     def connect(self, timeout=20):
-        import hashlib
-        import os
         self.sock = self._open_tls(timeout)
         self.sock.settimeout(timeout)
         key = base64.b64encode(os.urandom(16)).decode()

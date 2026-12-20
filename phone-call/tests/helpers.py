@@ -5,7 +5,11 @@ import struct
 import sys
 import threading
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+_TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+_PHONE_CALL_DIR = os.path.dirname(_TESTS_DIR)
+_REPO_ROOT_DIR = os.path.dirname(_PHONE_CALL_DIR)
+sys.path.insert(0, _PHONE_CALL_DIR)
+sys.path.insert(0, _REPO_ROOT_DIR)
 
 _TIMEOUT = object()
 

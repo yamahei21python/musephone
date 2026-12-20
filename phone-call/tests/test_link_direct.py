@@ -4,7 +4,8 @@ import unittest
 from unittest import mock
 
 import helpers  # noqa: F401
-import link_direct
+import link_direct  # シムが repo root を sys.path に追加する
+from musephone.common import tunnel
 
 
 class FakeSock:
@@ -36,7 +37,7 @@ class TestConnectDirect(unittest.TestCase):
         sock = FakeSock([b"HTTP/1.1 200 Connection established\r\n\r\n"])
         env = {"HTTPS_PROXY": "http://user:p%40ss@proxy.local:8080"}
         with mock.patch.dict("os.environ", env, clear=True), \
-                mock.patch.object(link_direct.socket, "create_connection",
+                mock.patch.object(tunnel.socket, "create_connection",
                                   return_value=sock) as cc:
             s = link_direct.connect_direct("100.64.0.1", 19001, timeout=7)
         self.assertIs(s, sock)
@@ -47,14 +48,14 @@ class TestConnectDirect(unittest.TestCase):
         cred = base64.b64encode(b"user:p@ss").decode()
         self.assertIn(f"Proxy-Authorization: Basic {cred}", sent)
         self.assertEqual(sock.timeout_set, ("called", None))
-        self.assertEqual(sock.nodelay[0], link_direct.socket.IPPROTO_TCP)
+        self.assertEqual(sock.nodelay[0], tunnel.socket.IPPROTO_TCP)
         self.assertEqual(sock.nodelay[2], 1)
 
     def test_no_auth_header_without_credentials(self):
         sock = FakeSock([b"HTTP/1.1 200 Connection established\r\n\r\n"])
         env = {"HTTPS_PROXY": "http://proxy.local"}
         with mock.patch.dict("os.environ", env, clear=True), \
-                mock.patch.object(link_direct.socket, "create_connection",
+                mock.patch.object(tunnel.socket, "create_connection",
                                   return_value=sock) as cc:
             link_direct.connect_direct()
         cc.assert_called_once_with(("proxy.local", 3130), timeout=30)
@@ -66,7 +67,7 @@ class TestConnectDirect(unittest.TestCase):
         with mock.patch.dict("os.environ",
                              {"HTTPS_PROXY": "http://proxy.local:8080"},
                              clear=True), \
-                mock.patch.object(link_direct.socket, "create_connection",
+                mock.patch.object(tunnel.socket, "create_connection",
                                   return_value=sock):
             with self.assertRaises(ConnectionError) as cm:
                 link_direct.connect_direct()
@@ -78,7 +79,7 @@ class TestConnectDirect(unittest.TestCase):
         with mock.patch.dict("os.environ",
                              {"HTTPS_PROXY": "http://proxy.local:8080"},
                              clear=True), \
-                mock.patch.object(link_direct.socket, "create_connection",
+                mock.patch.object(tunnel.socket, "create_connection",
                                   return_value=eof_sock):
             with self.assertRaises(ConnectionError):
                 link_direct.connect_direct()
@@ -87,7 +88,7 @@ class TestConnectDirect(unittest.TestCase):
         with mock.patch.dict("os.environ",
                              {"HTTPS_PROXY": "http://proxy.local:8080"},
                              clear=True), \
-                mock.patch.object(link_direct.socket, "create_connection",
+                mock.patch.object(tunnel.socket, "create_connection",
                                   return_value=early_sock):
             with self.assertRaises(ConnectionError) as cm:
                 link_direct.connect_direct()

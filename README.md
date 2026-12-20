@@ -91,6 +91,22 @@ Gemini の API キーは環境変数 `GEMINI_API_KEY` か `.gemini_key`（600 �
 
 ---
 
+## テスト
+
+全 suite をまとめて実行する（ネットワーク・実機不要）。
+
+```sh
+sh scripts/test_all.sh
+```
+
+phone-call だけ実行する場合:
+
+```sh
+cd phone-call && python3 -m unittest discover -s tests -q
+```
+
+---
+
 ## このリポジトリに含めていないもの
 
 - 資格情報（`.auth_token` / `.gemini_key` / `.token` / `.env`）と SQLite の実データ

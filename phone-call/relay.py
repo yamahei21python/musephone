@@ -11,33 +11,31 @@
 - ヘッダ 12byte: magic(2) ver(1) type(1) seq(4) timestamp_ms(4)
 - コーデックは差し替え可能: OpusCodec (libopus ctypes) / PcmMockCodec。
 """
+import os
 import socket
-import struct
+import sys
 import threading
 import time
 
-from dsp import SAMPLE_RATE, FRAME_MS, FRAME_SAMPLES
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
 
-MAGIC = b"MP"
-VERSION = 1
-TYPE_AUDIO = 1
-TYPE_BYE = 3
-HEADER = struct.Struct("!2sBBII")
+from dsp import SAMPLE_RATE, FRAME_MS, FRAME_SAMPLES
+from musephone.common.framing import (  # noqa: F401 (再エクスポート)
+    MAGIC,
+    VERSION,
+    TYPE_AUDIO,
+    TYPE_BYE,
+    TYPE_CTRL,
+    HEADER,
+    LEN,
+    pack_frame,
+    unpack_frame,
+)
+
 # 実運用は両側とも OpusCodec(bitrate=16000) 指定、DESIGN.mdも16kbps。
 BITRATE = 16000
-
-
-def pack_frame(seq, ts_ms, payload, ftype=TYPE_AUDIO):
-    return HEADER.pack(MAGIC, VERSION, ftype, seq & 0xFFFFFFFF, ts_ms & 0xFFFFFFFF) + payload
-
-
-def unpack_frame(data):
-    if len(data) < HEADER.size:
-        raise ValueError("short frame")
-    magic, ver, ftype, seq, ts = HEADER.unpack(data[:HEADER.size])
-    if magic != MAGIC or ver != VERSION:
-        raise ValueError("bad magic/version")
-    return ftype, seq, ts, data[HEADER.size:]
 
 
 # コーデックは codec.py へ移設 (macOS/Linux 両対応の libopus 解決込み)。
@@ -46,7 +44,6 @@ from codec import OpusCodec, PcmMockCodec, make_codec
 
 
 # ---- TCP transport (本番採用) ----
-LEN = struct.Struct("!H")
 MAX_FRAME_AGE_MS = 300
 
 
