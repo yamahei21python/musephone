@@ -7,6 +7,7 @@ Live再接続・ナレーション判定・無音監視は test_call.Orchestrato
 import json
 import os
 import time
+import wave
 
 import echo_metrics
 from event_log import sanitize

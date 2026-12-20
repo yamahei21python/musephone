@@ -161,6 +161,7 @@ class Bridge:
         self.dec = OpusCodec(bitrate=16000)  # VM -> user
         self.play_q = queue.Queue()
         self.dialed = False
+        self.external = False
         self.stop = False
         self.rec_proc = None
         self.play_proc = None
@@ -306,6 +307,28 @@ class Bridge:
             self.elog.emit("dial_sent", {"rc": r.returncode, "number_last4": number[-4:]})
             _android.android_snapshot_async(self, "dial")
             self.link.send_ctrl({"event": "dial_sent", "rc": r.returncode})
+        elif cmd == "arm_external" and not self.dialed:
+            # LINE等、電話回線以外の通話を外部から開始するモード。
+            # 発信自体はVM側がADB UI操作で行い、bridgeはSCOノード出現に
+            # recorder/playerを追随させるだけ。承認必須・残存ノード時は拒否。
+            if obj.get("approved") is not True:
+                self.link.send_ctrl({"event": "dial_rejected",
+                                     "reason": "approval"})
+                return
+            sink, source, seen, _card_id = self.nodes
+            if has_sco_nodes(sink, source):
+                self.link.send_ctrl({"event": "dial_rejected",
+                                     "reason": "residual_sco_nodes"})
+                return
+            self.dialed = True
+            self.external = True
+            self.watchdog.timeout_after = 45.0
+            self.timing.mark("dial_received", self.now())
+            self.watchdog.start(time.monotonic())
+            self.timing.mark("dial_sent", self.now())
+            self.elog.emit("arm_external", {})
+            self.link.send_ctrl({"event": "dial_sent", "rc": 0,
+                                 "external": True})
         elif cmd == "hangup":
             self.timing.mark("hangup_received", self.now())
             self.hangup()
@@ -655,8 +678,8 @@ class Bridge:
                                   and self.play_sink == sink
                                   and self.rec_source == source)
                 if volume_control_should_run(
-                        self.dialed, state, have_fresh,
-                        self._volume_control_done):
+                        self.dialed, 2 if self.external else state,
+                        have_fresh, self._volume_control_done):
                     self._volume_control_done = True
                     self.timing.mark("volume_control_start", self.now())
                     self._volume_control_async(sink)

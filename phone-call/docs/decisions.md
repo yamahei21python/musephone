@@ -282,3 +282,23 @@
   - `close_info.kind == ws_close_frame`: `code` 1007 → プロトコル違反 (clientContent 混在 / setup不正)、1011 → サーバ内部、1000/1001 → 正常終了系。
   - `tcp_closed_without_close_frame`: 直前の `goaway` 有無、`connected_s` が 60/120/300 付近 → サーバ時間上限、`live_audio_age_s` 大 or 直前 `audio_stats` の `user_frames` 増分0 → 入力枯渇。
 - 未確認: 上記は自動テスト (単体) で検証済みで、実回線の店員役テストでは未確認。実通話で `live_disconnected` / `live_goaway_reconnected` / `recorder_eof` / `live_audio_age` を確認する。
+
+## 2026-12-20 oFono backend + D-Bus policy / LINE通話テスト経路
+- HFP backendを native → ofono へ切替 (51-musephone-hfp.conf)。
+  理由: PipeWire native の transport 再生成 race 回避。
+  ロールバックは backend=native + wireplumber再起動 + ofono停止。
+- oFono実通話で SCO が開かなかった原因を特定: Xperia(AG)発 eSCO を
+  oFono が "Reject SCO: Agent not registered" で拒否。headless構成
+  (seat-monitoring無効) では WirePlumber実行ユーザーが D-Bus system
+  policy の at_console 扱いにならず HandsfreeAudioAgent 登録が
+  AccessDenied になる。対策として ofono-musephone.conf を
+  /etc/dbus-1/system.d/ に配置し send_destination=org.ofono /
+  send_interface=org.ofono.HandsfreeAudioAgent を許可。dry-run成功、
+  実通話SCO出現は未確認。
+- LINE音声通話を会話側デバッグ経路として追加 (LINE-CALL.md)。
+  電話回線を使わず無料で会話制御・数字認識・Live切断を検証できる。
+  発信は ADB UI操作 (line_call.sh / line_dial_pi.py)、音声は
+  Bluetooth SCO 経由で bridge へ。bridge には外部開始モード
+  (arm_external) を追加し、発信自体はVM側、bridgeはSCOノード出現に
+  recorder/player を追随させるだけにした。承認必須・残存ノード時は拒否。
+- report.py の import wave 欠落を修正 (録音書き出し NameError)。

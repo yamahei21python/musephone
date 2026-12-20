@@ -198,7 +198,7 @@ class Orchestrator:
     def __init__(self, dial, prebuffer_ms=500,
                  approved=False, number=NUMBER, prompt=PROMPT,
                  save_prefix="test-call", title="テスト発信記録",
-                 job=None):
+                 job=None, external=False, external_dial_hook=None):
         if dial and not approved:
             raise ValueError("発信には本人の承認 (--approved) が必須")
         self.dial = dial
@@ -209,10 +209,13 @@ class Orchestrator:
         # 台本プロンプトとcustomVocabularyをそこから生成する。
         # job未指定 (テスト発信) は従来の固定プロンプトを使う。
         self.job = job
+        self.external = external
+        self.external_dial_hook = external_dial_hook
+        self._had_sco = False
         self.save_prefix = save_prefix
         self.title = title
         self.silence = SilenceMonitor()
-        self.sco_silence = ScoSilenceMonitor()
+        self.sco_silence = ScoSilenceMonitor(timeout=120.0 if external else 10.0)
         self.failure_reason = None
         self.prebuffer_ms = prebuffer_ms
         self.t0 = time.monotonic()
@@ -498,7 +501,13 @@ class Orchestrator:
         elif ev == "nodes":
             # SCOノード初出現 (sink/source両方) の時刻
             if obj.get("sink") and obj.get("source"):
+                self._had_sco = True
                 self.timing.mark("sco_nodes_first", self.now())
+            elif getattr(self, "external", False) and \
+                    getattr(self, "_had_sco", False) and \
+                    self.gate_released:
+                self.log("external_call_ended_nodes_gone")
+                self.call_ended.set()
         elif ev == "recorder_started":
             self.timing.mark("recorder_started", self.now())
         elif ev == "player_started":
@@ -1111,9 +1120,18 @@ class Orchestrator:
         self.silence.start(self.now())
         self.dial_requested = True
         self.timing.mark("dial_requested", self.now())
-        self.send_ctrl({"cmd": "dial", "number": self.number,
-                        "approved": True})
-        self.log("dial_requested", self.number[-4:])
+        if self.external:
+            self.send_ctrl({"cmd": "arm_external", "approved": True})
+            self.log("arm_external_requested")
+            self.offhook_at = self.now()
+            self.sco_silence.start(self.now())
+            if self.external_dial_hook:
+                threading.Thread(target=self._external_dial,
+                                 daemon=True).start()
+        else:
+            self.send_ctrl({"cmd": "dial", "number": self.number,
+                            "approved": True})
+            self.log("dial_requested", self.number[-4:])
         deadline = self.now() + MAX_SECONDS + 60
         last_age_emit = self.now()
         while not self.call_ended.is_set() and self.now() < deadline:
@@ -1199,6 +1217,15 @@ class Orchestrator:
                      self.stage_tracker.summary())
         self.save()
         return 1 if self.failure_reason else 0
+
+    def _external_dial(self):
+        try:
+            self.external_dial_hook(self.log)
+            self.log("external_dial_done")
+        except Exception as e:
+            self.failure_reason = f"external_dial_error:{type(e).__name__}"
+            self.log("external_dial_error", e)
+            self.call_ended.set()
 
     def _sample_tcp_stats(self):
         """別スレッドで ss -tin を取得し保持・emitする (失敗は無視)。"""
