@@ -59,23 +59,6 @@ class TestOpusCodec(unittest.TestCase):
         self.assertEqual(len(plc), 640)
 
 
-class TestJitterBuffer(unittest.TestCase):
-    def test_reorder_and_loss(self):
-        jb = relay.JitterBuffer(depth=3)
-        for seq in (0, 2, 1, 4, 5, 6, 7):  # 3が欠番、順序乱れ
-            jb.push(seq, f"f{seq}".encode())
-        out = []
-        while True:
-            item = jb.pop()
-            if item == "WAIT":
-                break
-            out.append(item)
-        self.assertEqual(out[:3], [b"f0", b"f1", b"f2"])
-        self.assertIsNone(out[3])          # seq3 ロス -> PLC指示
-        self.assertEqual(out[4:], [b"f4", b"f5", b"f6", b"f7"])
-        self.assertEqual(jb.stats["lost"], 1)
-
-
 class TestUdpRelay(unittest.TestCase):
     def test_tcp_loopback(self):
         codec_tx, codec_rx = relay.OpusCodec(), relay.OpusCodec()

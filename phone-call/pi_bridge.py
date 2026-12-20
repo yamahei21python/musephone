@@ -21,6 +21,7 @@ TYPE_CTRL=10 (JSON)。発信は VM からの ctrl dial を受けたとき1回だ
 カーネルログを残し、失敗時に競合の痕跡を確認できるようにする。
 """
 import argparse
+from collections import namedtuple
 import hmac
 import json
 import os
@@ -42,6 +43,8 @@ from event_log import EventLog, sanitize
 from metrics import JitterEstimator, TimingTracker
 from observability import SystemSampler
 
+# bluez_nodes() の戻り値 (sink, source, seen, card_id)
+BluezNodes = namedtuple("BluezNodes", "sink source seen card_id")
 NUMBER_RE = re.compile(r"^0\d{9,10}$")  # 日本国内形式のみ
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOKEN_FILE = os.path.expanduser("~/.config/musephone/token")
@@ -116,7 +119,7 @@ def bluez_nodes():
         objs = json.loads(out)
     except Exception as e:
         log("pw-dump error", e)
-        return None, None, [], None
+        return BluezNodes(None, None, [], None)
     sink = source = None
     card_id = None
     seen = []
@@ -134,7 +137,7 @@ def bluez_nodes():
             sink = name
         elif name.startswith("bluez_input"):
             source = name
-    return sink, source, seen, card_id
+    return BluezNodes(sink, source, seen, card_id)
 
 
 def card_profile():
@@ -803,7 +806,7 @@ class Bridge:
         # 例外はSSH認証済み旧経路で --allow-no-auth を明示した場合のみ。
         self.authed = bool(allow_no_auth)
         self.watchdog = ScoWatchdog()
-        self.nodes = (None, None, [], None)  # sink, source, seen, card_id
+        self.nodes = BluezNodes(None, None, [], None)
         self.state = None
         self._poll_stop = threading.Event()
         self.enc = OpusCodec(bitrate=16000)  # user -> VM (SCO 8kHzには十分)
@@ -943,7 +946,7 @@ class Bridge:
             _, profile = card_profile()
             if card_id is not None and profile != "audio-gateway":
                 log("precheck: profile", profile, "-> set audio-gateway")
-                self.nodes = (sink, source, seen, card_id)
+                self.nodes = BluezNodes(sink, source, seen, card_id)
                 self.try_profile_switch()
                 _, profile = card_profile()
                 sink, source, seen, card_id = bluez_nodes()
@@ -1036,7 +1039,7 @@ class Bridge:
 
         通話中は呼ばない (eSCO競合を踏むため、2026-12-20)。
         """
-        card_id = self.nodes[3]
+        card_id = self.nodes.card_id
         if card_id is None:
             log("profile switch: no bluez card")
             return
