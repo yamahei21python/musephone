@@ -3,7 +3,7 @@ import os
 import sys
 import unittest
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import helpers  # noqa: F401
 from mock_call import GatedPlayer
 from gemini_live import build_system_prompt
 

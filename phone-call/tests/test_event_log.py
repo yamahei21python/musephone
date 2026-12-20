@@ -4,7 +4,7 @@ import sys
 import tempfile
 import unittest
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import helpers  # noqa: F401
 from event_log import EventLog, sanitize
 
 

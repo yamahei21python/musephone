@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import helpers  # noqa: F401
 from metrics import (Distribution, JitterEstimator, SecondSeries,
                      StateTransitions, TimingTracker, TurnTracker,
                      append_index, clock_offset, render_summary_markdown)

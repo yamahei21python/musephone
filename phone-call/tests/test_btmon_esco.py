@@ -4,7 +4,7 @@ import tempfile
 import time
 import unittest
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import helpers  # noqa: F401
 from pi_bridge import filter_btmon_lines, parse_tap_target, prune_btmon_files
 
 UI_XML = (
