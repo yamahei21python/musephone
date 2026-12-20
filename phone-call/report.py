@@ -12,6 +12,7 @@ import wave
 import echo_metrics
 from event_log import sanitize
 from metrics import append_index, render_summary_markdown
+import relay_diag
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -27,7 +28,7 @@ def write_wav(path, pcm16k):
 def build_summary(orch):
     """ Orchestrator の属性を読んで summary dict を組み立てる。"""
     orch.timing.mark("session_end", orch.now(), overwrite=True)
-    return sanitize({
+    summary = {
         "session": orch.elog.session,
         "ts": str(time.strftime("%Y-%m-%dT%H:%M:%S%z")),
         "kind": "dial" if orch.dial else "dry_run",
@@ -69,7 +70,34 @@ def build_summary(orch):
         "tcp_stats": getattr(orch, "tcp_stats", None),
         "tcp_stats_samples": getattr(orch, "tcp_stats_samples", []),
         "live_audio_age_max_s": getattr(orch, "live_audio_age_max", None),
-    })
+        # 電話/LINE比較用モードと中継計装集計 (2026-12-21)
+        "mode": "line" if getattr(orch, "external", False) else "phone",
+        "external": bool(getattr(orch, "external", False)),
+        "opus_bitrate": getattr(orch, "opus_bitrate", None),
+        "gate": {
+            "released": bool(getattr(orch, "gate_released", False)),
+            "released_at_s": orch.timing.marks.get("gate_released"),
+            "reason": getattr(orch, "gate_reason", None),
+            "answered_speech_at_s": getattr(
+                orch, "answered_speech_at", None),
+            "discarded_bytes": orch.gate_discarded,
+        },
+        "levels": {
+            "user": orch.user_levels.summary()
+            if getattr(orch, "user_levels", None) else None,
+            "ai": orch.ai_levels.summary()
+            if getattr(orch, "ai_levels", None) else None,
+        },
+        "relay": {
+            "vm": orch.relay_summary()
+            if hasattr(orch, "relay_summary") else None,
+            "pi": (orch.pi_metrics or {}).get("relay")
+            if isinstance(orch.pi_metrics, dict) else None,
+        },
+    }
+    # 計測から次に直すべき箇所を自動判定 (根拠付き)
+    summary["diagnosis"] = relay_diag.diagnose(summary)
+    return sanitize(summary)
 
 
 def write_summary(orch):

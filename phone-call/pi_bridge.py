@@ -42,6 +42,8 @@ from wire import FrameChannel, TYPE_AUDIO
 from event_log import EventLog, sanitize
 from metrics import JitterEstimator, TimingTracker
 from observability import SystemSampler
+import relay_diag
+from dsp import frame_rms
 import bt
 import bt_control  # noqa: F401 (BT高レベル操作、precheck経由で使用)
 import volume_control as _volume_control
@@ -130,6 +132,12 @@ class Link:
     def send_batch(self, ftype, payloads):
         self.channel.send_batch(ftype, payloads)
 
+    def queue_audio_batch(self, payloads):
+        return self.channel.queue_audio_batch(payloads)
+
+    def relay_stats(self):
+        return self.channel.stats()
+
     def recv_loop(self, on_audio, on_ctrl, on_close=None):
         self.channel.recv_loop(on_audio, on_ctrl, on_close)
 
@@ -161,8 +169,19 @@ class Bridge:
         self.nodes = BluezNodes(None, None, [], None)
         self.state = None
         self._poll_stop = threading.Event()
-        self.enc = OpusCodec(bitrate=16000)  # user -> VM (SCO 8kHzには十分)
-        self.dec = OpusCodec(bitrate=16000)  # VM -> user
+        self.opus_bitrate = relay_diag.opus_bitrate(external=False)
+        self.enc = OpusCodec(bitrate=self.opus_bitrate)  # user -> VM
+        self.dec = OpusCodec(bitrate=self.opus_bitrate)  # VM -> user
+        # 中継停滞計装 (2026-12-21)
+        self.tcp_tracker = relay_diag.TcpStatsTracker()
+        self.path_tracker = relay_diag.PathTracker()
+        self.stall_detector = relay_diag.StallDetector()
+        self.user_levels = relay_diag.LevelStats(
+            silence_rms=60.0, speech_rms=300.0)
+        self.ai_levels = relay_diag.LevelStats(
+            silence_rms=60.0, speech_rms=300.0)
+        self.stale_recv_dropped = 0
+        self.route_info = None
         self.play_q = queue.Queue()
         self.dialed = False
         self.external = False
@@ -235,13 +254,56 @@ class Bridge:
             "observability": self.sampler.summary(),
             "telephony": self.sampler.telephony,
             "call_end_snapshots": self.sampler.call_end_snapshots,
+            "relay": self.relay_summary(),
         }
+
+    def relay_summary(self):
+        stats = {}
+        try:
+            stats = self.link.relay_stats()
+        except Exception:
+            pass
+        stats.update({
+            "opus_bitrate": self.opus_bitrate,
+            "tcp": self.tcp_tracker.summary(),
+            "path": self.path_tracker.summary(),
+            "route": self.route_info,
+            "stalls": self.stall_detector.summary(),
+            "stale_recv_dropped": self.stale_recv_dropped,
+            "levels": {"user": self.user_levels.summary(),
+                       "ai": self.ai_levels.summary()},
+        })
+        return stats
+
+    def relay_snapshot(self):
+        """停滞切り分け用スナップショット (TCP/キュー/経路)。"""
+        snap = {"t_s": round(self.now(), 3)}
+        try:
+            snap["channel"] = self.link.relay_stats()
+        except Exception as e:
+            snap["channel_error"] = type(e).__name__
+        tcp = relay_diag.tcp_snapshot(getattr(self.link, "sock", None))
+        if tcp:
+            self.tcp_tracker.note(tcp)
+            snap["tcp"] = tcp
+        return snap
 
     # ---- VM -> Pi ----
     def on_audio(self, payload):
         if not self.authed:
             return
+        # 停滞後に一括流入した古いAI音声は再生しない (最新のみ)。
+        excess = self.link.channel.recv_age.last_excess_ms
+        if excess is not None and excess > relay_diag.recv_stale_ms():
+            self.stale_recv_dropped += 1
+            if self.stale_recv_dropped == 1 or \
+                    self.stale_recv_dropped % 50 == 0:
+                self.elog.emit("stale_ai_frame_dropped", {
+                    "excess_ms": excess,
+                    "dropped_total": self.stale_recv_dropped})
+            return
         pcm = self.dec.decode(payload)
+        self.ai_levels.add(frame_rms(pcm))
         self.ai_arrival.note_frame(self.now())
         self.stats["ai_frames"] += 1
         self.ai_raw.write(pcm)
@@ -269,12 +331,28 @@ class Bridge:
         if cmd == "ping":
             # VM/Pi時計ずれ推定用。受信・送信壁時計を返す
             pi_recv = time.time()
+            snap = self.relay_snapshot()
             self.link.send_ctrl({"event": "pong",
                                  "vm_send_wall": obj.get("vm_send_wall"),
                                  "pi_recv_wall": pi_recv,
-                                 "pi_send_wall": time.time()})
+                                 "pi_send_wall": time.time(),
+                                 "pi_relay": {
+                                     "queue": (snap.get("channel") or {})
+                                     .get("queue"),
+                                     "tcp": snap.get("tcp"),
+                                     "stalls": len(
+                                         self.stall_detector.stalls)}})
             return
         log("ctrl from VM:", obj)
+        if cmd in ("dial", "arm_external") and obj.get("opus_bitrate"):
+            try:
+                self.opus_bitrate = self.enc.set_bitrate(
+                    int(obj["opus_bitrate"]))
+                self.dec.set_bitrate(self.opus_bitrate)
+                self.elog.emit("opus_bitrate", {
+                    "bitrate": self.opus_bitrate, "cmd": cmd})
+            except Exception as e:
+                self._err("opus_bitrate_error", e)
         if cmd == "precheck":
             run_precheck(self)
         elif cmd == "dial" and not self.dialed:
@@ -414,16 +492,18 @@ class Bridge:
             if len(buf) >= need:
                 frame, buf = buf[:need], buf[need:]
                 self.rec_arrival.note_frame(self.now())
+                self.user_levels.add(frame_rms(frame))
                 self.user_raw.write(frame)
                 self.stats["user_frames"] += 1
                 batch.append(self.enc.encode(frame))
                 if len(batch) >= 5:
-                    try:
-                        self.link.send_batch(TYPE_AUDIO, batch)
-                    except Exception as e:
-                        log("send user audio error", e)
-                        self._err("send_user_audio_error", e)
-                        return
+                    # 非同期有界キュー: TCP停滞時も録音を止めず、
+                    # 古い音声は破棄して最新のみ送る (2026-12-21)。
+                    dropped = self.link.queue_audio_batch(batch)
+                    if dropped:
+                        self.elog.emit("audio_queue_dropped", {
+                            "dropped_batches": dropped,
+                            "queue": self.link.channel.stats()["queue"]})
                     batch = []
 
     def _on_recorder_eof(self, proc):
@@ -575,7 +655,41 @@ class Bridge:
             except Exception as e:
                 self._err("sampler_error", e)
             tick += 1
-            if tick % 3 == 0:  # 15秒毎に電波状態/通話状態を記録
+            # 中継停滞計装: 5秒毎にTCP/キュー/スループットを記録。
+            # 停滞検出時は即時イベント+経路スナップショット。
+            try:
+                snap = self.relay_snapshot()
+                self.elog.emit("relay_diag_pi", snap)
+                ch = self.link.channel
+                stall = self.stall_detector.check(
+                    self.now(),
+                    (ch.last_recv_t - self.t0)
+                    if ch.last_recv_t else None,
+                    send_blocked_s=ch.send_blocked_s(),
+                    queue_depth=ch.queue_depth(),
+                    dropped=(ch.queue_dropped_oldest
+                             + ch.queue_dropped_stale)) \
+                    if self.dialed else None
+                if stall:
+                    stall["snapshot"] = snap
+                    stall["path"] = relay_diag.tailscale_status()
+                    stall["route"] = relay_diag.route_snapshot()
+                    self.elog.emit("relay_stall_pi", stall)
+                    log("relay stall detected:", stall["reasons"])
+            except Exception as e:
+                self._err("relay_diag_error", e)
+            if tick % 3 == 0:  # 15秒毎に経路(DERP/直結)と電波状態を記録
+                try:
+                    status = relay_diag.tailscale_status()
+                    tr = self.path_tracker.note(self.now(), status)
+                    if status:
+                        self.elog.emit("path_state", status)
+                    if tr:
+                        self.elog.emit("path_transition", tr)
+                        log("path transition:", tr)
+                    self.route_info = relay_diag.route_snapshot()
+                except Exception as e:
+                    self._err("path_diag_error", e)
                 try:
                     tsnap = self.sampler.telephony_snapshot()
                     if tsnap:
@@ -663,6 +777,15 @@ class Bridge:
         self.nodes = bluez_nodes()
         sink, source, seen, _ = self.nodes
         log("initial bluez nodes:", seen)
+        try:
+            self.route_info = relay_diag.route_snapshot()
+            status = relay_diag.tailscale_status()
+            self.path_tracker.note(self.now(), status)
+            self.elog.emit("path_state_initial", {
+                "path": status, "route": self.route_info,
+                "opus_bitrate": self.opus_bitrate})
+        except Exception as e:
+            self._err("path_diag_error", e)
         self.link.send_ctrl({"event": "ready", "sink": sink, "source": source,
                              "call_state": call_state()})
         threading.Thread(target=self.link.recv_loop,
@@ -770,6 +893,10 @@ class Bridge:
                     f.close()
                 except Exception:
                     pass
+            try:
+                self.link.channel.stop_sender()
+            except Exception:
+                pass
             try:
                 self.link.sock.close()
             except Exception:

@@ -35,6 +35,7 @@ from metrics import (JitterEstimator, SecondSeries, StateTransitions,
 from session_connect import connect_to_pi
 from link_direct import PI_HOST
 from net_diag import ByteRateTracker, PingTracker, run_ss_ti
+import relay_diag
 import report
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -245,8 +246,9 @@ class Orchestrator:
         self.bridge_ready = threading.Event()
         self.auth_ok = None
         self.precheck = None
-        self.enc = OpusCodec(bitrate=16000)
-        self.dec = OpusCodec(bitrate=16000)
+        self.opus_bitrate = relay_diag.opus_bitrate(external=external)
+        self.enc = OpusCodec(bitrate=self.opus_bitrate)
+        self.dec = OpusCodec(bitrate=self.opus_bitrate)
         self.channel = FrameChannel(None, t0=self.t0)
         self.conn = None
         self.live = None
@@ -280,7 +282,9 @@ class Orchestrator:
         self.user_arrival = JitterEstimator()
         self.ai_send_stats = JitterEstimator()
         self.rms_gain_series = SecondSeries()
-        self.turn_tracker = TurnTracker()
+        # LINE発話RMSは小さいためターン検出閾値もモード別にする
+        self.turn_tracker = TurnTracker(
+            speech_rms=60.0 if external else 800.0)
         self.echo_mute_state = StateTransitions()
         self.live_event_counts = {}
         self.errors = []
@@ -314,6 +318,18 @@ class Orchestrator:
         self._last_ping_at = None
         self._last_tcp_stats_at = None
         self._tcp_stats_inflight = False
+        # 中継停滞計装・音声レベル・ゲート記録 (2026-12-21)
+        self.tcp_tracker = relay_diag.TcpStatsTracker()
+        self.stall_detector = relay_diag.StallDetector()
+        self.user_levels = relay_diag.LevelStats(
+            silence_rms=60.0,
+            speech_rms=60.0 if external else 300.0)
+        self.ai_levels = relay_diag.LevelStats(
+            silence_rms=60.0, speech_rms=300.0)
+        self.stale_recv_dropped = 0
+        self.gate_reason = None
+        self.last_pi_relay = None
+        self._last_relay_diag_at = None
 
     def now(self):
         return time.monotonic() - self.t0
@@ -385,7 +401,26 @@ class Orchestrator:
 
     def send_batch(self, payloads):
         self.ai_send_stats.note_batch(self.now())
-        self.channel.send_batch(TYPE_AUDIO, payloads)
+        # 非同期有界キュー: TCP停滞時もLive受信を止めず、
+        # 古いAI音声は破棄して最新のみ送る (2026-12-21)。
+        dropped = self.channel.queue_audio_batch(payloads)
+        if dropped:
+            self.elog.emit("audio_queue_dropped", {
+                "dropped_batches": dropped,
+                "queue": self.channel.stats()["queue"]})
+
+    def relay_summary(self):
+        stats = self.channel.stats()
+        stats.update({
+            "opus_bitrate": self.opus_bitrate,
+            "tcp": self.tcp_tracker.summary(),
+            "stalls": self.stall_detector.summary(),
+            "stale_recv_dropped": self.stale_recv_dropped,
+            "levels": {"user": self.user_levels.summary(),
+                       "ai": self.ai_levels.summary()},
+            "last_pi_relay": self.last_pi_relay,
+        })
+        return stats
 
     # ---- Pi -> VM ----
     def pi_recv_loop(self):
@@ -410,6 +445,7 @@ class Orchestrator:
             rms = frame_rms(pcm)
             self.user_rms_peak = max(self.user_rms_peak, rms)
             self.sco_silence.note_frame(rms)
+        self.user_levels.add(rms)
         self.rms_gain_series.add(
             t_now, rms=rms,
             gain=round(self.input_proc.normalizer.gain, 3))
@@ -427,6 +463,17 @@ class Orchestrator:
                 "live_events": dict(self.live_event_counts)})
             self.user_rms_peak = 0.0
         self.user_pcm += pcm
+        # 停滞後に一括流入した古い相手音声はLive/ゲートへ流さない。
+        # 録音と統計には残す (切り分け用)。
+        excess = self.channel.recv_age.last_excess_ms
+        if excess is not None and excess > relay_diag.recv_stale_ms():
+            self.stale_recv_dropped += 1
+            if self.stale_recv_dropped == 1 or \
+                    self.stale_recv_dropped % 50 == 0:
+                self.elog.emit("stale_user_frame_dropped", {
+                    "excess_ms": excess,
+                    "dropped_total": self.stale_recv_dropped})
+            return
         # 呼出音カット+ゲイン正規化を通してからLiveへ。
         # ゲート解放前は無音が返り、解放時に第一声がまとめて返る。
         processed = self.input_proc.process(pcm)
@@ -471,6 +518,7 @@ class Orchestrator:
     def release_gate(self, why):
         if not self.gate_released:
             self.gate_released = True
+            self.gate_reason = why
             self.timing.mark("gate_released", self.now())
             # 文字起こし経由で解放された場合も入力側ゲートを開ける
             self.input_proc.gate_released = True
@@ -501,6 +549,8 @@ class Orchestrator:
             ps = getattr(self, "ping_stats", None)
             if ps is not None and "vm_send_wall" in obj:
                 ps.note_pong(obj["vm_send_wall"], now_wall)
+            if obj.get("pi_relay") is not None:
+                self.last_pi_relay = obj["pi_relay"]
             return
         self.log("ctrl", obj)
         ev = obj.get("event")
@@ -870,6 +920,7 @@ class Orchestrator:
         while len(self._ai_buf) >= need:
             frame, self._ai_buf = self._ai_buf[:need], self._ai_buf[need:]
             self.echo_mute.note_ai_audio(self.now())
+            self.ai_levels.add(frame_rms(frame))
             self.turn_tracker.note_ai_frame(self.now())
             self.ai_send_stats.note_frame(self.now())
             self.ai_frames += 1
@@ -1064,7 +1115,7 @@ class Orchestrator:
         self.conn = conn
         self.timing.mark("bridge_connected", self.now())
         self.log("bridge_connected_direct")
-        self.channel.sock = self.conn
+        self.channel.attach(self.conn)
         threading.Thread(target=self.pi_recv_loop, daemon=True).start()
         self.send_ctrl({"cmd": "auth", "token": token})
         for _ in range(60):
@@ -1136,7 +1187,8 @@ class Orchestrator:
         self.dial_requested = True
         self.timing.mark("dial_requested", self.now())
         if self.external:
-            self.send_ctrl({"cmd": "arm_external", "approved": True})
+            self.send_ctrl({"cmd": "arm_external", "approved": True,
+                            "opus_bitrate": self.opus_bitrate})
             self.log("arm_external_requested")
             # offhook/無応答タイマーはUI発信完了後に開始する。
             # arm時点で開始すると、発信操作約20秒+呼出で上限に
@@ -1146,7 +1198,8 @@ class Orchestrator:
                                  daemon=True).start()
         else:
             self.send_ctrl({"cmd": "dial", "number": self.number,
-                            "approved": True})
+                            "approved": True,
+                            "opus_bitrate": self.opus_bitrate})
             self.log("dial_requested", self.number[-4:])
         deadline = self.now() + MAX_SECONDS + 60
         last_age_emit = self.now()
@@ -1158,6 +1211,35 @@ class Orchestrator:
             last_ping = getattr(self, "_last_ping_at", None)
             if last_ping is None or wall_now - last_ping >= 5.0:
                 self.send_ping()
+            # 中継停滞計装: 2秒毎にTCP_INFO/キューを記録し停滞検出。
+            # VM側ソケットはproxy宛のためss dst Pi では取れない。
+            # 実ソケットのTCP_INFOが正 (2026-12-21)。
+            last_diag = getattr(self, "_last_relay_diag_at", None)
+            if last_diag is None or wall_now - last_diag >= 2.0:
+                self._last_relay_diag_at = wall_now
+                try:
+                    tcp = relay_diag.tcp_snapshot(self.conn)
+                    if tcp:
+                        self.tcp_tracker.note(tcp)
+                        self.tcp_stats = tcp
+                    self.elog.emit("relay_diag_vm", {
+                        "channel": self.channel.stats(), "tcp": tcp})
+                    ch = self.channel
+                    stall = self.stall_detector.check(
+                        self.now(),
+                        (ch.last_recv_t - self.t0)
+                        if ch.last_recv_t else None,
+                        send_blocked_s=ch.send_blocked_s(),
+                        queue_depth=ch.queue_depth(),
+                        dropped=(ch.queue_dropped_oldest
+                                 + ch.queue_dropped_stale))
+                    if stall:
+                        stall["tcp"] = tcp
+                        stall["channel"] = ch.stats()
+                        self.elog.emit("relay_stall_vm", stall)
+                        self.log("relay_stall_vm", stall["reasons"])
+                except Exception as e:
+                    self.log("relay_diag_error", e)
             last_tcp = getattr(self, "_last_tcp_stats_at", None)
             if not getattr(self, "_tcp_stats_inflight", False) and \
                     (last_tcp is None or wall_now - last_tcp >= 10.0):
@@ -1255,7 +1337,7 @@ class Orchestrator:
     def _sample_tcp_stats(self):
         """別スレッドで ss -tin を取得し保持・emitする (失敗は無視)。"""
         try:
-            s = run_ss_ti(PI_HOST)
+            s = relay_diag.tcp_snapshot(self.conn) or run_ss_ti(PI_HOST)
             if isinstance(s, dict):
                 self.tcp_stats = s
                 self.tcp_stats_samples.append(s)

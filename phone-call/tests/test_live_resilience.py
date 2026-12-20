@@ -469,8 +469,9 @@ class TestInstrumentation(unittest.TestCase):
             orch.live_audio_age_max = 1.23
             summary = report.build_summary(orch)
             self.assertEqual(summary["live_audio_age_max_s"], 1.23)
-            self.assertEqual(list(summary.keys())[-1],
-                             "live_audio_age_max_s")
+            # diagnosis が末尾 (2026-12-21 判定セクション追加)
+            self.assertEqual(list(summary.keys())[-1], "diagnosis")
+            self.assertIn("verdicts", summary["diagnosis"])
             # 属性欠落 (object.__new__ 経路) でも落ちない
             del orch.live_audio_age_max
             summary2 = report.build_summary(orch)

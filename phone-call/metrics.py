@@ -332,7 +332,8 @@ def clock_offset(vm_send_wall, pi_recv_wall, pi_send_wall, vm_recv_wall):
 def render_summary_markdown(summary):
     """サマリdict -> 人間可読Markdown表。"""
     lines = [f"# 計測サマリ {summary.get('session', '')}", ""]
-    lines.append(f"- 種別: {summary.get('kind')} / prefix: "
+    lines.append(f"- 種別: {summary.get('kind')} / モード: "
+                 f"{summary.get('mode')} / prefix: "
                  f"{summary.get('save_prefix')}")
     lines.append(f"- 発信: {summary.get('dial')} / 会話成立: "
                  f"{summary.get('conversation_established')} / "
@@ -402,6 +403,49 @@ def render_summary_markdown(summary):
     if le:
         lines += ["", f"## Liveイベント種別カウント: "
                       f"{json.dumps(le, ensure_ascii=False)}"]
+    diag = summary.get("diagnosis") or {}
+    if diag:
+        lines += ["", "## 判定 (次に直すべき箇所)", "",
+                  f"**{diag.get('headline')}**", "",
+                  "| 領域 | 判定 | 根拠 | 次手 |",
+                  "|---|---|---|---|"]
+        for v in diag.get("verdicts", []):
+            ev = "; ".join(str(e) for e in v.get("evidence", []))
+            lines.append(f"| {v.get('area')} | {v.get('status')} | "
+                         f"{ev} | {v.get('next_action')} |")
+    relay = summary.get("relay") or {}
+    if relay:
+        lines += ["", "## 中継計装", ""]
+        for side in ("vm", "pi"):
+            r = relay.get(side) or {}
+            if not r:
+                continue
+            q = r.get("queue") or {}
+            tcp = r.get("tcp") or {}
+            lines.append(
+                f"- {side}: opus={r.get('opus_bitrate')} "
+                f"queue_dropped_oldest={q.get('dropped_oldest')} "
+                f"dropped_stale={q.get('dropped_stale')} "
+                f"max_depth={q.get('max_depth')} "
+                f"send_block_ms={((r.get('send') or {}).get('block_ms'))} "
+                f"recv_queueing_ms={((r.get('recv_age') or {}).get('queueing_delay_ms'))} "
+                f"tcp_rtt_ms={tcp.get('rtt_ms')} "
+                f"retrans_rate={tcp.get('retrans_rate')} "
+                f"stalls={((r.get('stalls') or {}).get('stall_count'))} "
+                f"stale_recv_dropped={r.get('stale_recv_dropped')}")
+            thr = (r.get("throughput") or {}).get("peak_bps")
+            if thr:
+                lines.append(f"  - peak_bps: {thr}")
+        pi_path = ((relay.get("pi") or {}).get("path") or {})
+        if pi_path:
+            lines.append(f"- path: derp_ratio={pi_path.get('derp_ratio')} "
+                         f"transitions={pi_path.get('transitions')}")
+    levels = summary.get("levels") or {}
+    if levels:
+        lines += ["", f"## 音声レベル: {json.dumps(levels, ensure_ascii=False)}"]
+    gate = summary.get("gate") or {}
+    if gate:
+        lines += ["", f"## ゲート: {json.dumps(gate, ensure_ascii=False)}"]
     err = summary.get("errors") or []
     if err:
         lines += ["", "## エラー", ""]
@@ -441,6 +485,21 @@ def append_index(path, summary, max_bytes=1_000_000):
         "live_disconnects": len(summary.get("live_disconnects") or []),
         "echo_max_corr": (summary.get("echo_correlation")
                           or {}).get("max_corr"),
+        "mode": summary.get("mode"),
+        "diagnosis_primary": ((summary.get("diagnosis") or {})
+                              .get("primary_next_fix") or {}).get("area"),
+        "relay_queue_dropped": sum(
+            ((summary.get("relay") or {}).get(side) or {})
+            .get("queue", {}).get("dropped_oldest", 0)
+            + ((summary.get("relay") or {}).get(side) or {})
+            .get("queue", {}).get("dropped_stale", 0)
+            for side in ("vm", "pi")),
+        "relay_max_queueing_ms": max(
+            [(((summary.get("relay") or {}).get(side) or {})
+              .get("recv_age") or {}).get("max_excess_ms") or 0
+             for side in ("vm", "pi")] or [0]),
+        "ping_rtt_max_ms": ((summary.get("ping") or {})
+                            .get("rtt_ms") or {}).get("max"),
     }
     try:
         if os.path.getsize(path) > max_bytes:

@@ -79,11 +79,20 @@ class OpusCodec:
         self.dec = lib.opus_decoder_create(SAMPLE_RATE, 1, ctypes.byref(err))
         if err.value != 0 or not self.dec:
             raise RuntimeError(f"opus_decoder_create failed: {err.value}")
+        self.bitrate = bitrate
         # OPUS_SET_BITRATE = 4002
         lib.opus_encoder_ctl(ctypes.c_void_p(self.enc), 4002, bitrate)
         # OPUS_SET_INBAND_FEC = 4012, OPUS_SET_PACKET_LOSS_PERC = 4014
         lib.opus_encoder_ctl(ctypes.c_void_p(self.enc), 4012, 1)
         lib.opus_encoder_ctl(ctypes.c_void_p(self.enc), 4014, 10)
+
+    def set_bitrate(self, bitrate):
+        """エンコーダのビットレートを途中で変更する (LINE切替用)。"""
+        bitrate = max(6000, min(32000, int(bitrate)))
+        self.lib.opus_encoder_ctl(
+            ctypes.c_void_p(self.enc), 4002, bitrate)
+        self.bitrate = bitrate
+        return bitrate
 
     def encode(self, pcm: bytes) -> bytes:
         """PCM s16le 20ms (640byte) -> Opusフレーム"""
@@ -119,6 +128,12 @@ class OpusCodec:
 
 class PcmMockCodec:
     """libopus が無い環境用。PCMをそのまま運ぶ (帯域超過するので本番不可)。"""
+
+    bitrate = None
+
+    def set_bitrate(self, bitrate):
+        self.bitrate = bitrate
+        return bitrate
 
     def encode(self, pcm):
         return pcm
