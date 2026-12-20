@@ -17,7 +17,7 @@
   - `line_call.py` は `--approved` 必須（無ければ exit 2、発信しない）。`approved=True` のハードコードは廃止。
   - 友だち名 `LINE_FRIEND_NAME`（VM環境変数、または `--friend NAME`）必須。未指定は発信前に exit 2。
   - `line_call.sh` は `LINE_FRIEND_NAME` 必須＋プロフィール名 verify。未設定なら発信しない。
-  - VM → Pi の SSH リモートコマンドには `LINE_FRIEND_NAME=<quote> python3 ~/musephone-call/line_dial_pi.py` の形で前置して渡す。
+  - VM → Pi の SSH リモートコマンドには `LINE_FRIEND_NAME=<quote> python3 ~/musephone/phone-call/line_dial_pi.py` の形で前置して渡す。
 
 ## 手順
 
@@ -91,7 +91,7 @@ adb exec-out screencap -p > /tmp/xperia-call.png
 
 ## スクリプト（2026-12-20 23:43 JST 作成、同日 安全ガード改訂）
 
-対象: VM `~/workspace/musephone-call/`、Pi `~/musephone-call/`。
+対象: VM/Pi `<repo root>/phone-call/`（例: `~/musephone/phone-call/`）。実機での新パス配備は未検証。
 
 ### line_call.py（VM側・会話テスト付き発信の入口）
 
@@ -103,7 +103,7 @@ python3 line_call.py --approved --friend "本人名"
 
 - `--approved` 必須（無いと exit 2、発信しない）。`approved=True` ハードコードは廃止。
 - `LINE_FRIEND_NAME`（VM環境変数）または `--friend NAME` 必須。未指定は発信前に exit 2。
-- VM → Pi の SSH リモートコマンドに `LINE_FRIEND_NAME=<quote> python3 ~/musephone-call/line_dial_pi.py` の形で前置して渡す。
+- VM → Pi の SSH リモートコマンドに `LINE_FRIEND_NAME=<quote> python3 ~/musephone/phone-call/line_dial_pi.py` の形で前置して渡す。
 - SSH オプションは `pi_ssh.ssh_base(timeout=25, strict=True, batch=True)`:
   `-i` は `MUSEPHONE_SSH_KEY`（既定 `~/.ssh/id_ed25519`）、`UserKnownHostsFile`、
   `StrictHostKeyChecking=no`、`BatchMode=yes`、`ConnectTimeout=25`。ProxyCommand は `MUSEPHONE_SSH_PROXY` で挿入。

@@ -33,6 +33,8 @@
 | `gemini_live.py` | Gemini Live接続、台本プロンプト、想定語彙、再接続 |
 | `audio_input.py` | 呼出音カット、ゲート判定、AGC（内部増幅） |
 | `dsp.py` | PCM純関数（フレーム定数、RMS、トーン判定、24k→16kリサンプル、微小ディザ） |
+| `call_monitors.py` | 通話しきい値モニタ（EchoMute / SilenceMonitor / ScoSilenceMonitor の純ロジック） |
+| `ws_framing.py` | WebSocket フレーミング純関数（RFC6455 client、フレーム解析/生成） |
 | `conversation_control.py` | 待機ナレーション破棄、挨拶フォールバック |
 | `relay.py` | TCPフレーミング（pack/unpack）、TcpSender/TcpReceiver |
 | `wire.py` | Pi⇔VMフレーミング送受信（FrameChannel、100msバッチ） |
@@ -57,6 +59,15 @@
 | `musephone-bridge.service` | Pi側 `pi_bridge.py --serve` の systemd user service |
 | `LINE-CALL.md` | LINE音声通話の発信手順・安全ガード・未検証点 |
 | `docs/decisions.md` | 決定事項・実測根拠の索引（コード読解前の参照用） |
+
+### シムとレイアウト
+
+`android_control.py` / `pi_ssh.py` / `link_direct.py` / `wire.py` / `relay.py`（`framing` 部分）/
+`dsp.py` は後方互換シム。実体はリポジトリルートの `musephone/common/*`
+（`adb.py` / `ssh.py` / `tunnel.py` / `framing.py` / `dsp.py`）。シムが repo root を
+`sys.path` に追加するため、`musephone/` が `phone-call/` と同居している必要がある。
+`android_control.py` の CLI、`relay.py` の TCP transport、`wire.py` の `BATCH_FRAMES` は
+`phone-call/` 側に残る。
 
 ## BT・音量の手動操作（スクリプト化済み）
 
@@ -120,7 +131,8 @@ python3 volume_control.py down --presses 1 --yes
 2. Android端末とPiをBluetoothペアリングし、通話音声プロファイルを
    有効にする。端末はUSBでPiへ接続し、ADB認可を済ませる。
 3. Pi側に `~/.config/musephone/token`（権限600）を作成し、
-   `musephone-bridge.service` をsystemd user serviceとして有効化する。
+   `musephone-bridge.service` をsystemd user serviceとして有効化する
+   （unit は `%h/musephone/phone-call` = リポジトリルートの `phone-call` を前提。実機での新パス配備は未検証）。
 4. サーバ側で環境変数を設定する:
    - `GEMINI_API_KEY`: Gemini APIキー
    - `HTTPS_PROXY`: VM→Pi直結TCP（`link_direct.py`）が必須で読むruntimeプロキシURL
@@ -156,9 +168,9 @@ GitHub `feature/phone-call` を正本とし、VM/Piともクローンから取�
 ローカルで直接コードを育てない。修正はGHへpushしてから各機で取得する。
 
 1. GHを更新する (修正をcommit/push。秘密・個人情報・録音・ログは入れない)。
-2. VM/Piでクローンまたは `git pull` する。
+2. VM/Piでクローンまたは `git pull` する（リポジトリルートは `~/musephone` の想定）。
    ```sh
-   git clone -b feature/phone-call <repo-url>
+   git clone -b feature/phone-call <repo-url> musephone
    cd musephone/phone-call
    ```
 3. 設定する: `musephone.env.example` を `musephone.env` (git管理外) に

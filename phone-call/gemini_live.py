@@ -453,6 +453,54 @@ class RealLiveClient:
             raise ConnectionError("connection closed by server")
         self._buf += chunk
 
+    def _handle_control_frame(self, opcode, data):
+        """制御フレームを処理する (呼び出し側の _io_lock 内で呼ぶ)。
+
+        "pong": ping処理済み (継続), "closed": close処理済み (終端None),
+        None: 非制御フレーム。
+        """
+        if opcode == WS_OP_PING:      # ping -> pong (RLock再入)
+            self._send_frame(WS_OP_PONG, data)
+            return "pong"
+        if opcode == WS_OP_CLOSE:     # close
+            code = (struct.unpack(">H", data[:WS_CLOSE_CODE_LEN])[0]
+                    if len(data) >= WS_CLOSE_CODE_LEN else None)
+            reason = (data[WS_CLOSE_CODE_LEN:].decode("utf-8", "replace")
+                      if len(data) > WS_CLOSE_CODE_LEN else "")
+            self.close_info = self._close_snapshot(
+                "ws_close_frame", code=code,
+                reason=reason[:WS_REASON_MAX])
+            self.ready = False
+            self._frag_payload = b""
+            return "closed"
+        return None
+
+    def _recv_slice(self, deadline, sliced):
+        """ソケットから1slice受信してバッファへ追加 (ロック内で呼ぶ)。
+
+        sliced=False: ブロッキング受信 (_fill_buf)。Trueを返す。
+        sliced=True: 最大 WS_RECV_SLICE_S 受信。タイムアウト時は False。
+        """
+        if not sliced:
+            self._fill_buf()
+            return True
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise socket.timeout("timed out")
+            slice_s = min(WS_RECV_SLICE_S, remaining)
+        else:
+            slice_s = WS_RECV_SLICE_S
+        try:
+            self.sock.settimeout(slice_s)
+            chunk = self.sock.recv(WS_RECV_CHUNK)
+        except (socket.timeout, TimeoutError):
+            return False
+        if not chunk:
+            raise ConnectionError("connection closed by server")
+        self._buf += chunk
+        return True
+
     def _next_message(self, deadline=None, sliced=True):
         """1メッセージ分のpayloadを返す。closeフレームなら None。
 
@@ -467,19 +515,10 @@ class RealLiveClient:
                 frame = self._try_take_frame()
                 if frame is not None:
                     fin, opcode, data = frame
-                    if opcode == WS_OP_PING:      # ping -> pong (RLock再入)
-                        self._send_frame(WS_OP_PONG, data)
+                    ctrl = self._handle_control_frame(opcode, data)
+                    if ctrl == "pong":
                         continue
-                    if opcode == WS_OP_CLOSE:     # close
-                        code = (struct.unpack(">H", data[:WS_CLOSE_CODE_LEN])[0]
-                                if len(data) >= WS_CLOSE_CODE_LEN else None)
-                        reason = (data[WS_CLOSE_CODE_LEN:].decode("utf-8", "replace")
-                                  if len(data) > WS_CLOSE_CODE_LEN else "")
-                        self.close_info = self._close_snapshot(
-                            "ws_close_frame", code=code,
-                            reason=reason[:WS_REASON_MAX])
-                        self.ready = False
-                        self._frag_payload = b""
+                    if ctrl == "closed":
                         return None
                     self._frag_payload += data
                     if fin:
@@ -487,26 +526,8 @@ class RealLiveClient:
                         self._frag_payload = b""
                         return payload
                     continue
-                if not sliced:
-                    self._fill_buf()
-                    continue
-                if deadline is not None:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise socket.timeout("timed out")
-                    slice_s = min(WS_RECV_SLICE_S, remaining)
-                else:
-                    slice_s = WS_RECV_SLICE_S
-                try:
-                    self.sock.settimeout(slice_s)
-                    chunk = self.sock.recv(WS_RECV_CHUNK)
-                except (socket.timeout, TimeoutError):
-                    chunk = None
-                else:
-                    if not chunk:
-                        raise ConnectionError("connection closed by server")
-                    self._buf += chunk
-            if chunk is None and deadline is not None:
+                received = self._recv_slice(deadline, sliced)
+            if not received and deadline is not None:
                 if time.monotonic() >= deadline:
                     raise socket.timeout("timed out")
 
@@ -515,9 +536,7 @@ class RealLiveClient:
         return self._next_message(sliced=False)
 
     # ---- public API ----
-    def connect(self, timeout=20):
-        self.sock = self._open_tls(timeout)
-        self.sock.settimeout(timeout)
+    def _ws_handshake(self, timeout):
         key = base64.b64encode(os.urandom(16)).decode()
         lines = [
             f"GET {LIVE_PATH} HTTP/1.1",
@@ -542,6 +561,8 @@ class RealLiveClient:
         if accept not in head:
             self.close()
             raise ConnectionError("WS handshake: bad Sec-WebSocket-Accept")
+
+    def _await_setup(self, timeout):
         self._send_frame(WS_OP_TEXT, json.dumps(self.setup).encode())
         msg = self.recv_json(timeout=timeout)
         if msg:
@@ -551,6 +572,13 @@ class RealLiveClient:
             self.close()
             raise ConnectionError(
                 f"setup not completed: {json.dumps(msg)[:WS_BODY_MAX]} close={close}")
+        return msg
+
+    def connect(self, timeout=20):
+        self.sock = self._open_tls(timeout)
+        self.sock.settimeout(timeout)
+        self._ws_handshake(timeout)
+        msg = self._await_setup(timeout)
         self.ready = True
         self.connected_at = time.monotonic()
         return msg

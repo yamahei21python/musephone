@@ -47,3 +47,10 @@ phone-call/musephone.env
 .mypy_cache/
 recordings/
 tmp-*
+state.json
+search_state.json
+last_shot.png
+logs/
+venv/
+**/venv/
+*.png

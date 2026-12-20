@@ -90,74 +90,57 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
         if args.cmd == "home":
-            ok = home(wait_s=args.wait)
+            ok = _adb_mod.home(wait_s=args.wait)
             print("ok: home" if ok else "NG: home")
             return 0 if ok else 1
         if args.cmd == "keyevent":
-            rc = send_keyevent(args.code)
+            rc = _adb_mod.send_keyevent(args.code)
             return 0 if rc == 0 else 1
         if args.cmd == "tap":
-            tap_xy(args.x, args.y)
+            _adb_mod.tap_xy(args.x, args.y)
             if args.wait:
                 time.sleep(args.wait)
             print(f"tapped {args.x} {args.y}")
             return 0
         if args.cmd == "shot":
-            path = screenshot(args.path)
+            path = _adb_mod.screenshot(args.path)
             print(path)
             return 0
         if args.cmd == "dump":
-            print(dump_xml())
+            print(_adb_mod.dump_xml())
             return 0
         if args.cmd == "nodes":
-            print(json.dumps(dump_nodes(), ensure_ascii=False))
+            print(json.dumps(_adb_mod.dump_nodes(), ensure_ascii=False))
             return 0
         if args.cmd == "find":
-            nodes = dump_nodes()
-            hit = find(nodes, text=args.text) \
-                or find(nodes, desc_contains=args.text)
+            nodes = _adb_mod.dump_nodes()
+            hit = _adb_mod.find(nodes, text=args.text) \
+                or _adb_mod.find(nodes, desc_contains=args.text)
             if hit is None:
                 print("not found", file=sys.stderr)
                 return 1
             print(json.dumps(hit, ensure_ascii=False))
             return 0
         if args.cmd == "verify":
-            hit = verify(args.keyword, timeout=args.timeout)
+            hit = _adb_mod.verify(args.keyword, timeout=args.timeout)
             print(f"ok: {args.keyword}" if hit else f"NG: {args.keyword}")
             return 0 if hit else 1
         if args.cmd == "launch":
-            launch_app(args.package, wait=args.wait)
+            _adb_mod.launch_app(args.package, wait=args.wait)
             print(f"launched {args.package}")
             return 0
         if args.cmd == "force-stop":
-            rc = force_stop(args.package)
+            rc = _adb_mod.force_stop(args.package)
             print(f"force-stopped {args.package}")
             return 0 if rc == 0 else 1
         if args.cmd == "start-activity":
-            start_activity(args.action)
+            _adb_mod.start_activity(args.action)
             return 0
     except Exception as e:
         print(f"ERROR {type(e).__name__}: {e}", file=sys.stderr)
         return 1
     return 2
 
-
-if __name__ != "__main__":
-    # テストの mock.patch.object(android_control, ...) が実体側へ効くよう、
-    # モジュール実体を musephone.common.adb に寄せる (CLI関数はそこへ複製)。
-    import types
-
-    _ns = _adb_mod.__dict__
-    _ns["argparse"] = argparse
-    _ns["json"] = json
-    _ns["sys"] = sys
-    for _name in ("build_parser", "main"):
-        _fn = globals()[_name]
-        _copy = types.FunctionType(
-            _fn.__code__, _ns, _fn.__name__, _fn.__defaults__, _fn.__closure__)
-        _copy.__kwdefaults__ = _fn.__kwdefaults__
-        setattr(_adb_mod, _name, _copy)
-    sys.modules[__name__] = _adb_mod
 
 if __name__ == "__main__":
     sys.exit(main())

@@ -488,29 +488,47 @@ class Orchestrator:
         threading.Thread(target=self._live_reconnect,
                          args=(handle,), daemon=True).start()
 
+    def _close_client_quietly(self, client):
+        if client is None:
+            return
+        try:
+            client.close()
+        except Exception:
+            pass
+
+    def _reconnect_budget_exceeded(self, started):
+        return self.now() - started > LIVE_RECONNECT_BUDGET_S
+
+    def _reconnect_open_client(self, attempt, handle, fail_event):
+        client = RealLiveClient(self.live_job, resumption_handle=handle)
+        try:
+            client.connect(timeout=10)
+        except Exception as e:
+            self.log(fail_event,
+                     f"attempt {attempt} handle="
+                     f"{mask_handle(handle)}: {e}")
+            self._close_client_quietly(client)
+            if handle:
+                handle = None  # 次は新規接続
+            return None, handle
+        return client, handle
+
+    def _start_live_recv(self, client):
+        threading.Thread(target=self.live_recv_loop,
+                         args=(client,), daemon=True).start()
+
     def _live_reconnect(self, handle):
         started = self.now()
         try:
             for attempt in range(1, LIVE_RECONNECT_MAX + 1):
                 if self.call_ended.is_set():
                     return
-                if self.now() - started > LIVE_RECONNECT_BUDGET_S:
+                if self._reconnect_budget_exceeded(started):
                     break
                 self.live_reconnects += 1
-                client = RealLiveClient(self.live_job,
-                                        resumption_handle=handle)
-                try:
-                    client.connect(timeout=10)
-                except Exception as e:
-                    self.log("live_reconnect_failed",
-                             f"attempt {attempt} handle="
-                             f"{mask_handle(handle)}: {e}")
-                    try:
-                        client.close()
-                    except Exception:
-                        pass
-                    if handle:
-                        handle = None  # 次は新規接続+文脈引き継ぎ
+                client, handle = self._reconnect_open_client(
+                    attempt, handle, "live_reconnect_failed")
+                if client is None:
                     continue
                 self.live = client
                 # 死んだセッションの状態を持ち越さない:
@@ -568,8 +586,7 @@ class Orchestrator:
                 # 新recvループが即エラーになっても次の再接続を
                 # 受け付けられるよう、成功処理を終えてから下ろす
                 self.live_reconnecting = False
-                threading.Thread(target=self.live_recv_loop,
-                                 args=(client,), daemon=True).start()
+                self._start_live_recv(client)
                 return
             self._live_lost("reconnect_failed")
         finally:
@@ -667,7 +684,7 @@ class Orchestrator:
             for attempt in range(1, LIVE_RECONNECT_MAX + 1):
                 if self.call_ended.is_set():
                     return
-                if self.now() - started > LIVE_RECONNECT_BUDGET_S:
+                if self._reconnect_budget_exceeded(started):
                     break
                 with self._live_lock:
                     if self.call_ended.is_set() or self.live is not old:
@@ -675,20 +692,9 @@ class Orchestrator:
                     if self.live_reconnects >= LIVE_RECONNECT_MAX:
                         break
                     self.live_reconnects += 1
-                client = RealLiveClient(self.live_job,
-                                        resumption_handle=handle)
-                try:
-                    client.connect(timeout=10)
-                except Exception as e:
-                    self.log("live_goaway_reconnect_failed",
-                             f"attempt {attempt} handle="
-                             f"{mask_handle(handle)}: {e}")
-                    try:
-                        client.close()
-                    except Exception:
-                        pass
-                    if handle:
-                        handle = None  # 次は新規接続
+                client, handle = self._reconnect_open_client(
+                    attempt, handle, "live_goaway_reconnect_failed")
+                if client is None:
                     continue
                 with self._live_lock:
                     replaced = (not self.call_ended.is_set()
@@ -697,24 +703,17 @@ class Orchestrator:
                         self.live = client
                 if not replaced:
                     # 別経路で置換済み: 新クライアントを捨てる
-                    try:
-                        client.close()
-                    except Exception:
-                        pass
+                    self._close_client_quietly(client)
                     return
                 # 旧セッションは差し替え後に best-effort で閉じる
-                try:
-                    old.close()
-                except Exception:
-                    pass
+                self._close_client_quietly(old)
                 self.log("live_goaway_reconnected",
                          f"attempt {attempt} resumed={bool(handle)} "
                          f"wait_s={self.now() - started:.1f}")
                 self.elog.emit("live_goaway_reconnected", {
                     "wait_s": round(self.now() - started, 2),
                     "resumed": bool(handle)})
-                threading.Thread(target=self.live_recv_loop,
-                                 args=(client,), daemon=True).start()
+                self._start_live_recv(client)
                 return
             self.log("live_goaway_reconnect_failed", "budget exhausted")
         except Exception as e:

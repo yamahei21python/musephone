@@ -10,6 +10,7 @@ from unittest import mock
 
 import helpers
 from helpers import make_xml
+from musephone.common import adb as _adb
 import android_control as ac
 
 
@@ -247,7 +248,7 @@ class TestCli(unittest.TestCase):
         nodes = ac.parse_nodes(make_xml([
             ("音声通話", "", (0, 0, 10, 10)),
         ]))
-        with mock.patch.object(ac, "dump_nodes", return_value=nodes):
+        with mock.patch.object(_adb, "dump_nodes", return_value=nodes):
             rc, out, _ = self._run(["verify", "音声通話"])
             self.assertEqual(rc, 0)
             self.assertIn("ok: 音声通話", out)
@@ -257,7 +258,7 @@ class TestCli(unittest.TestCase):
 
     def test_nodes_json_output(self):
         nodes = ac.parse_nodes(make_xml([("開始", "", (0, 0, 10, 10))]))
-        with mock.patch.object(ac, "dump_nodes", return_value=nodes):
+        with mock.patch.object(_adb, "dump_nodes", return_value=nodes):
             rc, out, _ = self._run(["nodes"])
         self.assertEqual(rc, 0)
         data = json.loads(out)
@@ -265,7 +266,7 @@ class TestCli(unittest.TestCase):
 
     def test_find_outputs_json_or_fails(self):
         nodes = ac.parse_nodes(make_xml([("開始", "", (0, 0, 10, 10))]))
-        with mock.patch.object(ac, "dump_nodes", return_value=nodes):
+        with mock.patch.object(_adb, "dump_nodes", return_value=nodes):
             rc, out, _ = self._run(["find", "開始"])
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(out)["text"], "開始")
@@ -274,7 +275,7 @@ class TestCli(unittest.TestCase):
             self.assertIn("not found", err)
 
     def test_tap_cli_with_wait(self):
-        with mock.patch.object(ac, "tap_xy") as tap, \
+        with mock.patch.object(_adb, "tap_xy") as tap, \
                 mock.patch.object(ac.time, "sleep") as sl:
             rc, out, _ = self._run(["tap", "10", "20", "--wait", "2"])
         self.assertEqual(rc, 0)
@@ -283,13 +284,13 @@ class TestCli(unittest.TestCase):
         self.assertIn("tapped 10 20", out)
 
     def test_shot_cli(self):
-        with mock.patch.object(ac, "screenshot", return_value="/tmp/a.png"):
+        with mock.patch.object(_adb, "screenshot", return_value="/tmp/a.png"):
             rc, out, _ = self._run(["shot", "/tmp/a.png"])
         self.assertEqual(rc, 0)
         self.assertIn("/tmp/a.png", out)
 
     def test_error_returns_1(self):
-        with mock.patch.object(ac, "dump_nodes",
+        with mock.patch.object(_adb, "dump_nodes",
                                side_effect=RuntimeError("adb down")):
             rc, _, err = self._run(["verify", "x"])
         self.assertEqual(rc, 1)

@@ -56,8 +56,10 @@ Tailscale tailnet, plus a phone-style voice conversation system on top of it
 
 | パス | 内容 |
 |---|---|
+| `musephone/` | 共通層（`common/adb.py` = ADB UI操作、`common/dsp.py`、`common/framing.py` = Pi⇔VM フレーミング、`common/ssh.py`、`common/tunnel.py`）。phone-call 側の旧名モジュールは後方互換シム |
 | `dedicated-phone/phone-bridge/` | ADB 越しの端末操作。`phone.py`（操作）、`forwarder.py`（CONNECT 中継）、`watchdog.py`（監視）、`posts_lib.py` / `x_search.py`（X の収集） |
 | `phone-call/` | 専用端末を「電話」として使う音声会話システム。`README.md` にモジュール構成・セットアップ、`DESIGN.md` に設計、`docs/decisions.md` に実測根拠 |
+| `scripts/` | `test_all.sh`（全 suite 実行）、`check_secrets.sh`（秘密値・禁止ファイル検査） |
 | `voice-conversation/voice-system/` | 音声会話の本体。`queue_server.py`（台帳）、`relay/relay.py`（端末側の中継）、`client.html`（通話クライアント）、`voice_worker.py`（STT＋相槌） |
 | `voice-conversation/live-test/` | Gemini Live の挙動を確かめた使い捨てプローブ群。設計判断の根拠がここにある |
 | `voice-conversation/stt-test/` | STT のベンチマーク |
@@ -119,6 +121,7 @@ cd phone-call && python3 -m unittest discover -s tests -q
 - 台帳サービスは全エンドポイントで Bearer 認証。`/health` と `/client` のみ公開
 - 中継はトークン未設定時に全保護エンドポイントを拒否する（fail-closed）
 - 診断ログは資格情報らしいキーを書く前にマスクする（`diag.py`）
+- コミット時の秘密値混入検査: `git config core.hooksPath .githooks`（`.githooks/pre-commit` が `scripts/check_secrets.sh` を実行）
 
 ## ライセンス
 

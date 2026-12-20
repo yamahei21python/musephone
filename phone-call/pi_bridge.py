@@ -67,6 +67,11 @@ TOKEN_FILE = os.path.expanduser("~/.config/musephone/token")
 # 録音プロセス予期しないEOF時の自己修復 (BT SCO瞬断など)
 REC_RESTART_MAX = 3
 REC_RESTART_BACKOFF_S = 0.3
+PW_BASE_ARGS = ("--raw", "--rate", "16000", "--channels", "1", "--format", "s16")
+FRAME_BYTES = FRAME_SAMPLES * 2
+EXTERNAL_WATCHDOG_INITIAL_S = 120.0
+EXTERNAL_WATCHDOG_AFTER_DONE_S = 45.0
+SESSION_MAX_S = 420
 _LOG_PATH = os.path.join(HERE, "pi-bridge.log")
 try:  # ログローテーション相当: 1MB超えたら1世代だけ退避
     if os.path.getsize(_LOG_PATH) > 1_000_000:
@@ -99,29 +104,6 @@ class Link:
         self.sock.settimeout(None)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.channel = FrameChannel(self.sock)
-
-    @property
-    def seq(self):
-        return self.channel.seq
-
-    @seq.setter
-    def seq(self, value):
-        self.channel.seq = value
-
-    @property
-    def t0(self):
-        return self.channel.t0
-
-    @t0.setter
-    def t0(self, value):
-        self.channel.t0 = value
-
-    @property
-    def send_lock(self):
-        return self.channel.send_lock
-
-    def send(self, ftype, payload):
-        self.channel.send(ftype, payload)
 
     def send_ctrl(self, obj):
         self.channel.send_ctrl(obj)
@@ -251,6 +233,33 @@ class Bridge:
         self.play_q.put(pcm)
         self.play_queue_max = max(self.play_queue_max, self.play_q.qsize())
 
+    def _reject_residual_nodes(self, record=False):
+        """多層防御: precheck後に残存ノードが現れていたら発信しない。
+
+        nodesは0.3秒間隔ポーラーの最新値。拒否した場合 True を返す。
+        record=True のときだけ log と dial_rejected_residual_nodes を残す。
+        """
+        sink, source, seen, _card_id = self.nodes
+        if not has_sco_nodes(sink, source):
+            return False
+        if record:
+            log("dial REJECTED (residual SCO nodes):", seen)
+            self.elog.emit("dial_rejected_residual_nodes", {"nodes": seen})
+        self.link.send_ctrl({"event": "dial_rejected",
+                             "reason": "residual_sco_nodes"})
+        return True
+
+    def _begin_dial(self, external=False):
+        """発信開始の共通手順。external時のみ初期待ち120秒に設定。"""
+        self.dialed = True
+        self.external = external
+        if external:
+            # ADB UI操作 (LINE起動・友だち検索・プロフィール・開始) の最大所要を
+            # 吸収するため120秒。external_dial_done 受信後に45秒へ短縮して再計測。
+            self.watchdog.timeout_after = EXTERNAL_WATCHDOG_INITIAL_S
+        self.timing.mark("dial_received", self.now())
+        self.watchdog.start(time.monotonic())
+
     def on_ctrl(self, obj):
         cmd = obj.get("cmd")
         if cmd == "auth":
@@ -286,18 +295,9 @@ class Bridge:
                                      "reason": "number_or_approval"})
                 return
             # 多層防御: precheck後に残存ノードが現れていたら発信しない
-            # (nodesは0.3秒間隔ポーラーの最新値)
-            sink, source, seen, _card_id = self.nodes
-            if has_sco_nodes(sink, source):
-                log("dial REJECTED (residual SCO nodes):", seen)
-                self.elog.emit("dial_rejected_residual_nodes",
-                               {"nodes": seen})
-                self.link.send_ctrl({"event": "dial_rejected",
-                                     "reason": "residual_sco_nodes"})
+            if self._reject_residual_nodes(record=True):
                 return
-            self.dialed = True
-            self.timing.mark("dial_received", self.now())
-            self.watchdog.start(time.monotonic())
+            self._begin_dial()
             r = subprocess.run(
                 ["adb", "shell", "am", "start", "-a",
                  "android.intent.action.CALL", "-d", f"tel:{number}"],
@@ -316,18 +316,9 @@ class Bridge:
                 self.link.send_ctrl({"event": "dial_rejected",
                                      "reason": "approval"})
                 return
-            sink, source, seen, _card_id = self.nodes
-            if has_sco_nodes(sink, source):
-                self.link.send_ctrl({"event": "dial_rejected",
-                                     "reason": "residual_sco_nodes"})
+            if self._reject_residual_nodes():
                 return
-            self.dialed = True
-            self.external = True
-            # ADB UI操作 (LINE起動・友だち検索・プロフィール・開始) の最大所要を
-            # 吸収するため120秒。external_dial_done 受信後に45秒へ短縮して再計測。
-            self.watchdog.timeout_after = 120.0
-            self.timing.mark("dial_received", self.now())
-            self.watchdog.start(time.monotonic())
+            self._begin_dial(external=True)
             self.timing.mark("dial_sent", self.now())
             self.elog.emit("arm_external", {})
             self.link.send_ctrl({"event": "dial_sent", "rc": 0,
@@ -336,7 +327,7 @@ class Bridge:
             # VM側の外部発信UI操作が完了した通知。SCOノード待ち45秒を
             # dial完了後から計測し直す (external で未dialedなら無視)。
             if self.external and self.dialed:
-                self.watchdog.timeout_after = 45.0
+                self.watchdog.timeout_after = EXTERNAL_WATCHDOG_AFTER_DONE_S
                 self.watchdog.start(time.monotonic())
                 self.timing.mark("external_dial_done", self.now())
                 self.elog.emit("external_dial_done", {})
@@ -358,14 +349,14 @@ class Bridge:
         external (LINE VoIP等) は mCallState=0 のままなので call_state() に
         頼らず、dialed なら必ず hangup する。
         """
-        if getattr(self, "external", False):
+        if self.external:
             if self.dialed:
                 self.hangup()
             return
         _android.ensure_hangup(self.dialed, call_state, self.hangup, log=log)
 
     def hangup(self):
-        if getattr(self, "external", False):
+        if self.external:
             _android.hangup_line(log=log)
         else:
             _android.hangup(log=log)
@@ -376,8 +367,7 @@ class Bridge:
 
     # ---- audio processes ----
     def start_recorder(self, source):
-        cmd = ["pw-record", "--raw", "--rate", "16000", "--channels", "1",
-               "--format", "s16", "--latency", "40ms",
+        cmd = ["pw-record", *PW_BASE_ARGS, "--latency", "40ms",
                "--target", source, "-"]
         log("start recorder:", " ".join(cmd))
         self.rec_proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
@@ -396,7 +386,7 @@ class Bridge:
         # 100msバッチ送信: 小フレーム毎のSSH/TCPオーバーヘッドで
         # 双方向合計がpovo 128kbpsを超え配送が実時間に追いつかなかった
         # (2026-12-20ジッタ実測)。5フレーム連結で解消。
-        need = FRAME_SAMPLES * 2
+        need = FRAME_BYTES
         buf = b""
         batch = []
         while not self.stop and self.rec_proc is proc:
@@ -464,8 +454,7 @@ class Bridge:
                 return
 
     def start_player(self, sink):
-        cmd = ["pw-play", "--raw", "--rate", "16000", "--channels", "1",
-               "--format", "s16", "--latency", "100ms",
+        cmd = ["pw-play", *PW_BASE_ARGS, "--latency", "100ms",
                "--target", sink, "-"]
         log("start player:", " ".join(cmd))
         self.play_proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
@@ -477,7 +466,7 @@ class Bridge:
                          daemon=True).start()
 
     def _play_loop(self, proc):
-        silence = b"\x00" * FRAME_SAMPLES * 2
+        silence = b"\x00" * FRAME_BYTES
         next_t = time.monotonic()
         prebuffered = False
         started = False
@@ -528,35 +517,29 @@ class Bridge:
             except Exception:
                 pass
 
+    def _sync_one(self, kind, node, running, start_fn):
+        """recorder/player の1系統をノード状態へ追随させる。"""
+        label = "recorder" if kind == "rec" else "player"
+        key = "source" if kind == "rec" else "sink"
+        action = audio_action(self.dialed, node, running)
+        if action in ("stop", "restart"):
+            log(f"stop {label} (node gone/changed):", running, "->", node)
+            self.elog.emit(f"{label}_stopped", {key: running})
+            self._stop_audio(kind)
+        if action in ("start", "restart"):
+            start_fn(node)
+            self.timing.mark(f"{label}_started", self.now())
+            self.elog.emit(f"{label}_started", {key: node})
+            self.link.send_ctrl({"event": f"{label}_started", key: node})
+
     def _sync_audio(self, sink, source):
         """ノード出現/消滅/交替にrecorder/playerを追随させる。
 
         発信前は起動しない (残存ノード張り付き防止)。発信後に現れた
         ノードで起動し、消えたら停止、替わったら再起動する。
         """
-        action = audio_action(self.dialed, source, self.rec_source)
-        if action in ("stop", "restart"):
-            log("stop recorder (node gone/changed):", self.rec_source,
-                "->", source)
-            self.elog.emit("recorder_stopped", {"source": self.rec_source})
-            self._stop_audio("rec")
-        if action in ("start", "restart"):
-            self.start_recorder(source)
-            self.timing.mark("recorder_started", self.now())
-            self.elog.emit("recorder_started", {"source": source})
-            self.link.send_ctrl({"event": "recorder_started",
-                                 "source": source})
-        action = audio_action(self.dialed, sink, self.play_sink)
-        if action in ("stop", "restart"):
-            log("stop player (node gone/changed):", self.play_sink,
-                "->", sink)
-            self.elog.emit("player_stopped", {"sink": self.play_sink})
-            self._stop_audio("play")
-        if action in ("start", "restart"):
-            self.start_player(sink)
-            self.timing.mark("player_started", self.now())
-            self.elog.emit("player_started", {"sink": sink})
-            self.link.send_ctrl({"event": "player_started", "sink": sink})
+        self._sync_one("rec", source, self.rec_source, self.start_recorder)
+        self._sync_one("play", sink, self.play_sink, self.start_player)
 
     def _sampler_loop(self):
         """5秒間隔でシステム状態を記録 (CPU/メモリ/温度/BT品質/回線)。"""
@@ -674,7 +657,7 @@ class Bridge:
         last_stats = 0.0
         t0 = time.monotonic()
         try:
-            while not self.stop and time.monotonic() - t0 < 420:
+            while not self.stop and time.monotonic() - t0 < SESSION_MAX_S:
                 sink, source, seen, _ = self.nodes
                 if seen != last_seen:
                     log("bluez nodes:", seen)
@@ -761,9 +744,8 @@ class Bridge:
             if self.btmon is not None:
                 btmon_stats = self.btmon.stop()
                 self.elog.emit("btmon_capture", btmon_stats)
-            for p in (self.rec_proc, self.play_proc):
-                if p:
-                    p.terminate()
+            self._stop_audio("rec")
+            self._stop_audio("play")
             for f in (self.user_raw, self.ai_raw):
                 try:
                     f.close()

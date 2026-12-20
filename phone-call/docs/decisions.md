@@ -353,3 +353,20 @@ LINE発信経路の誤発信防止・放置通話防止・watchdog/終了検知�
 - テスト: `tests/test_android_control.py` (26本)、`tests/test_pi_ssh.py` (5本)。既存テストは `adb`/`subprocess` patch 互換を維持。
 - 意図的に残した別系統: `call.py` は dry-run 既定の独立した電話発信CLI (serial指定・承認フロー) のため `android_control` へ統合しない。
 - 出典: `android_control.py` (`main`, `home`, `parse_nodes`, `dump_nodes`, `wait_for`, `tap_node`, `screenshot`, `launch_app`, `force_stop`, `send_keyevent`)、`pi_ssh.py` (`ssh_base`)、`line_dial_pi.py`、`bt.py` (`go_home`, `xperia_tap_connect`, `parse_tap_target`)、`android.py` (`hangup`, `hangup_line`)、`line_call.sh`、`session_connect.py`、`line_call.py`。
+
+## 18. musephone/common 集約と配備レイアウト (2026-12-21)
+
+- 共通ロジックを `musephone/common/` に集約 (`adb.py` / `dsp.py` / `framing.py` / `ssh.py` / `tunnel.py`)。
+  `phone-call/` 側の旧モジュール (`android_control.py` の実体は adb、`dsp.py`、`wire.py`、`relay.py` の framing、`pi_ssh.py`、`link_direct.py`) は
+  repo root を `sys.path` に追加する後方互換シムとして残す。`android_control.py` の CLI、`relay.py` の TCP transport、
+  `wire.py` の `BATCH_FRAMES` は `phone-call/` 側に残る。
+- 配備レイアウトを `<repo root>/phone-call` に統一 (repo root 例: `~/musephone`)。
+  `musephone-bridge.service` は `WorkingDirectory=%h/musephone/phone-call`、
+  `ExecStart=/usr/bin/python3 %h/musephone/phone-call/pi_bridge.py --serve --port 19001 --prebuffer-ms 500`。
+  `LINE-CALL.md` のパス表記も `~/musephone/phone-call/` に揃えた。ただし実機での新パス配備は未検証
+  (既存 `line_call.py` の `REMOTE_DIR = "~/musephone-call"` と `tests/test_line_call.py` は今回未変更)。
+- 秘密値混入防止: `scripts/check_secrets.sh` + `.githooks/pre-commit`。有効化は `git config core.hooksPath .githooks`。
+  staged/tracked の実値パターン (`sk-` / `AIza` / `ghp_` / `BEGIN ... PRIVATE KEY` / `Authorization: Bearer`) と
+  禁止ファイル名を検査し、秘密値本体は出力せずパスと行番号のみ表示、違反時 exit 1。
+- lint: `ruff.toml` (`E4`/`E7`/`E9`/`F`、シムの再エクスポート・`import *`・`E402` を例外)。CI は `scripts/test_all.sh` のみで ruff は載せない。
+- 出典: `musephone/common/`、`phone-call/*.py` シム群、`scripts/check_secrets.sh`、`.githooks/pre-commit`、`ruff.toml`、`.github/workflows/test.yml`、`phone-call/musephone-bridge.service`、`phone-call/LINE-CALL.md`。
