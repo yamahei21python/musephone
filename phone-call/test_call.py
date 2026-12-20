@@ -280,7 +280,13 @@ class Orchestrator:
         self.live_reconnects = 0
         self.live_reconnecting = False
         self._live_lock = threading.Lock()
+        self._goaway_reconnecting = False
         self.live_disconnects = []
+        # 入力keepalive (無音入力でLiveが切断される対策) と計装
+        self._last_live_audio_at = None
+        self._keepalive_started = False
+        self._keepalive_error_logged = False
+        self.live_audio_age_max = None
         self.live_usage = None
         self._live_audio_buffer = []  # 再接続中の相手音声 (上限付き)
         self.bridge_bytes_sent = 0
@@ -436,6 +442,7 @@ class Orchestrator:
                 continue
             try:
                 self.live.send_audio(out_pcm)
+                self._last_live_audio_at = self.now()
             except Exception as e:
                 if not self._live_send_error_logged:
                     self._live_send_error_logged = True
@@ -525,6 +532,9 @@ class Orchestrator:
                 self.pi_metrics = obj["pi_metrics"]
             self.log("bridge_end")
             self.call_ended.set()
+        elif ev == "recorder_eof":
+            # Pi側録音のEOF通知 (log()がelogもemitするため二重emitしない)
+            self.log("recorder_eof", obj.get("source"))
 
     def _live_lost(self, why):
         """再接続も尽きた場合に切断して報告する (無音通話を残さない)。"""
@@ -551,10 +561,18 @@ class Orchestrator:
                 return
             old = self.live
             handle = getattr(old, "resumption_handle", None)
+            last_audio = getattr(self, "_last_live_audio_at", None)
+            pm = getattr(self, "pi_metrics", None)
             record = {"t_s": round(self.now(), 2), "why": str(why)[:200],
                       "close_info": close_info,
                       "handle": mask_handle(handle),
-                      "stage": self.stage_tracker.stage}
+                      "stage": self.stage_tracker.stage,
+                      "live_audio_age_s": (
+                          round(self.now() - last_audio, 2)
+                          if last_audio is not None else None),
+                      "pi_play_underruns": (
+                          pm.get("play_underruns")
+                          if isinstance(pm, dict) else None)}
             self.live_disconnects.append(record)
             self.elog.emit("live_disconnected", record)
             self.log("live_disconnected", record)
@@ -623,6 +641,7 @@ class Orchestrator:
                         break
                     try:
                         client.send_audio(pcm)
+                        self._last_live_audio_at = self.now()
                     except Exception:
                         break
                     if i < len(buffered) - 1:
@@ -639,12 +658,16 @@ class Orchestrator:
                     if not self.gate_released:
                         pass
                     elif handle:
-                        client.send_client_turn(
+                        self._send_client_turn(
+                            client,
                             "接続が回復しました。先ほどの発話の続きから"
                             "自然に再開してください。最初から名乗り直さ"
-                            "ないでください。")
+                            "ないでください。",
+                            "reconnect_resume")
                     else:
-                        client.send_client_turn(self._context_handoff_text())
+                        self._send_client_turn(
+                            client, self._context_handoff_text(),
+                            "reconnect_handoff")
                 except Exception as e:
                     self.log("live_reconnect_context_error", e)
                 # 新recvループが即エラーになっても次の再接続を
@@ -665,6 +688,144 @@ class Orchestrator:
                 "台本の続きから自然に再開してください。必要なら"
                 "「失礼しました」と一言添えて用件を続けてください。"
                 "最初から名乗り直さないでください。")
+
+    def _send_client_turn(self, client, text, reason):
+        """clientContent送信の計装 (本文は出さず理由と長さのみ記録)。
+
+        client が None の場合も従来どおり例外を送出し、呼び出し側の
+        except 経路を変えない。
+        """
+        self.elog.emit("client_turn",
+                       {"reason": reason, "len": len(text)})
+        return client.send_client_turn(text)
+
+    def _emit_live_audio_age(self):
+        """入力無音時間の計装イベント (約1秒毎)。"""
+        last = getattr(self, "_last_live_audio_at", None)
+        age = round(self.now() - last, 2) if last is not None else None
+        self.elog.emit("live_audio_age", {
+            "age_s": age,
+            "live": self.live is not None,
+            "gate_released": self.gate_released})
+        if age is not None:
+            prev = getattr(self, "live_audio_age_max", None)
+            if prev is None or age > prev:
+                self.live_audio_age_max = age
+
+    def _live_keepalive(self):
+        """Pi音声が来ない間も微小ディザを送り、無音入力での切断を防ぐ。
+
+        ゲート解放前 (呼出音無音対策 job=10 系) と未接続時は送らない。
+        """
+        while not self.call_ended.is_set():
+            self.call_ended.wait(0.05)
+            if self.call_ended.is_set():
+                break
+            live = self.live
+            if live is None or not self.gate_released:
+                continue
+            last = getattr(self, "_last_live_audio_at", None)
+            if last is not None and self.now() - last < 0.10:
+                continue
+            try:
+                live.send_audio(dither_frame(FRAME_SAMPLES))
+                self._last_live_audio_at = self.now()
+            except Exception as e:
+                if not getattr(self, "_keepalive_error_logged", False):
+                    self._keepalive_error_logged = True
+                    self.log("live_keepalive_error", e)
+
+    def _on_goaway(self, detail):
+        """goAway受信時の先回り再接続を開始する。
+
+        旧セッションは差し替えまで生かして音の穴を最小化する。
+        通常切断経路 (live_reconnecting) が割り込んだ場合は通常経路を
+        優先し、先回り側は self.live is not old で諦める。
+        """
+        if self.call_ended.is_set():
+            return
+        with self._live_lock:
+            if self.live_reconnecting or self._goaway_reconnecting:
+                return
+            self._goaway_reconnecting = True
+            old = self.live
+            if old is None:
+                self._goaway_reconnecting = False
+                return
+            handle = getattr(old, "resumption_handle", None)
+            self.log("live_goaway_reconnect", str(detail)[:200])
+            self.elog.emit("live_goaway_reconnect",
+                           {"detail": sanitize(str(detail))[:200]})
+        threading.Thread(target=self._goaway_reconnect,
+                         args=(old, handle), daemon=True).start()
+
+    def _goaway_reconnect(self, old, handle):
+        """goAway先回り再接続。成功時は原子的に self.live を差し替える。
+
+        先回りなので状態リセット・バッファflush・継続指示は送らない
+        (文脈の継続性を優先)。
+        """
+        started = self.now()
+        try:
+            if old is None:
+                return
+            for attempt in range(1, LIVE_RECONNECT_MAX + 1):
+                if self.call_ended.is_set():
+                    return
+                if self.now() - started > LIVE_RECONNECT_BUDGET_S:
+                    break
+                with self._live_lock:
+                    if self.call_ended.is_set() or self.live is not old:
+                        return
+                    if self.live_reconnects >= LIVE_RECONNECT_MAX:
+                        break
+                    self.live_reconnects += 1
+                client = RealLiveClient(self.live_job,
+                                        resumption_handle=handle)
+                try:
+                    client.connect(timeout=10)
+                except Exception as e:
+                    self.log("live_goaway_reconnect_failed",
+                             f"attempt {attempt} handle="
+                             f"{mask_handle(handle)}: {e}")
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
+                    if handle:
+                        handle = None  # 次は新規接続
+                    continue
+                with self._live_lock:
+                    replaced = (not self.call_ended.is_set()
+                                and self.live is old)
+                    if replaced:
+                        self.live = client
+                if not replaced:
+                    # 別経路で置換済み: 新クライアントを捨てる
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
+                    return
+                # 旧セッションは差し替え後に best-effort で閉じる
+                try:
+                    old.close()
+                except Exception:
+                    pass
+                self.log("live_goaway_reconnected",
+                         f"attempt {attempt} resumed={bool(handle)} "
+                         f"wait_s={self.now() - started:.1f}")
+                self.elog.emit("live_goaway_reconnected", {
+                    "wait_s": round(self.now() - started, 2),
+                    "resumed": bool(handle)})
+                threading.Thread(target=self.live_recv_loop,
+                                 args=(client,), daemon=True).start()
+                return
+            self.log("live_goaway_reconnect_failed", "budget exhausted")
+        except Exception as e:
+            self.log("live_goaway_reconnect_failed", e)
+        finally:
+            self._goaway_reconnecting = False
 
     def _play_ai_pcm(self, pcm16):
         """判定済み (正当) なAI音声をPiへ送る。送信失敗でFalse。
@@ -760,6 +921,8 @@ class Orchestrator:
                         self.live_usage = sanitize(detail)
                     self.elog.emit(f"live_{k}", {"detail": detail})
                     self.log(f"live_{k}", sanitize(str(detail))[:300])
+            if "goAway" in msg:
+                self._on_goaway(msg["goAway"])
             unknown = [k for k in msg.keys() if k not in (
                 "serverContent", "setupComplete", "goAway",
                 "sessionResumptionUpdate", "toolCall",
@@ -937,6 +1100,10 @@ class Orchestrator:
                 pass
             return 1
         self.live = live
+        if not getattr(self, "_keepalive_started", False):
+            self._keepalive_started = True
+            threading.Thread(target=self._live_keepalive,
+                             daemon=True).start()
         self.timing.mark("live_setup_end", self.now())
         self.log("live_setup_complete", f"{time.monotonic() - t:.2f}s")
         threading.Thread(target=self.live_recv_loop, args=(live,),
@@ -948,6 +1115,7 @@ class Orchestrator:
                         "approved": True})
         self.log("dial_requested", self.number[-4:])
         deadline = self.now() + MAX_SECONDS + 60
+        last_age_emit = self.now()
         while not self.call_ended.is_set() and self.now() < deadline:
             # 回線観測: 秒次帯域・5秒毎ping・10秒毎TCP統計 (計測のみ)
             self.byte_rate.note(self.now(), self.bridge_bytes_sent,
@@ -982,22 +1150,29 @@ class Orchestrator:
                 self.log("fallback_greeting",
                          f"fire {self.greeting_fallback.fires}")
                 try:
-                    self.live.send_client_turn(FALLBACK_INSTRUCTION)
+                    self._send_client_turn(
+                        self.live, FALLBACK_INSTRUCTION,
+                        "fallback_greeting")
                 except Exception as e:
                     self.log("fallback_greeting_error", e)
             action = self.silence.update(self.now())
             if action == "nudge":
                 self.log("silence_nudge")
                 try:
-                    self.live.send_client_turn(
+                    self._send_client_turn(
+                        self.live,
                         "相手が45秒無音です。「お電話口でお待ちして"
-                        "おります」と短く一度だけ声をかけてください。")
+                        "おります」と短く一度だけ声をかけてください。",
+                        "silence_nudge")
                 except Exception as e:
                     self.log("nudge_error", e)
             elif action:
                 self.log(action)
                 self.send_hangup()
                 break
+            if self.now() - last_age_emit >= 1.0:
+                last_age_emit = self.now()
+                self._emit_live_audio_age()
             time.sleep(0.5)
         self.call_ended.wait(timeout=15)
         ps = getattr(self, "ping_stats", None)
