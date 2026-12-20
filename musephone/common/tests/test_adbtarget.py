@@ -195,6 +195,50 @@ class AdbTargetAutoReconnectTest(unittest.TestCase):
         ])
 
 
+class AdbTargetRetryDelayTest(unittest.TestCase):
+    def _run_down(self, target):
+        down = cp(rc=1, stderr="error: device offline\n")
+        ok = cp(stdout="ok\n")
+        with mock.patch.object(adb.subprocess, "run", side_effect=[down, ok]), \
+                mock.patch.object(adb.time, "sleep") as slp:
+            target.run("shell", "echo", "ok")
+        return slp
+
+    def test_retry_delay_05_sleeps_05(self):
+        t = adb.AdbTarget("adbpath", "SER", retry_delay=0.5)
+        t.reconnect = lambda: None
+        slp = self._run_down(t)
+        slp.assert_called_once_with(0.5)
+
+    def test_retry_delay_zero_skips_sleep(self):
+        t = adb.AdbTarget("adbpath", "SER", retry_delay=0)
+        t.reconnect = lambda: None
+        slp = self._run_down(t)
+        slp.assert_not_called()
+
+    def test_no_serial_connect_disconnect_return_none_without_subprocess(self):
+        t = adb.AdbTarget("adb", None)
+        with mock.patch.object(adb.subprocess, "run") as m:
+            self.assertIsNone(t.connect())
+            self.assertIsNone(t.disconnect())
+        m.assert_not_called()
+
+    def test_positional_five_args_compatible(self):
+        def rec():
+            return None
+
+        def ev(name, **kw):
+            return None
+
+        t = adb.AdbTarget("adbpath", "SER", rec, ev, 7)
+        self.assertEqual(t.adb_path, "adbpath")
+        self.assertEqual(t.serial, "SER")
+        self.assertIs(t.reconnect, rec)
+        self.assertIs(t.on_event, ev)
+        self.assertEqual(t.connect_timeout, 7)
+        self.assertEqual(t.retry_delay, 2.0)
+
+
 class EscapeAndRegexTest(unittest.TestCase):
     def test_escape_input_text(self):
         self.assertEqual(adb.escape_input_text("hello world"),

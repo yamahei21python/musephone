@@ -41,12 +41,13 @@ from musephone.common.adb import (  # noqa: E402
     SHELL_SPECIAL,  # noqa: F401 (re-export)
     AdbTarget,
     escape_input_text,
+    resolve_adb,
 )
 
 BASE = Path(__file__).resolve().parent
 STATE = BASE / "state.json"
 LOGDIR = BASE / "logs"
-ADB = os.environ.get("PHONE_ADB", str(Path(__file__).resolve().parent.parent / "platform-tools" / "adb"))
+ADB = resolve_adb(BASE)
 SERIAL = os.environ.get("PHONE_SERIAL", "127.0.0.1:15555")
 
 ALLOWLIST = {

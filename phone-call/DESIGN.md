@@ -1,4 +1,4 @@
-# musephone-call 設計メモ（Phase 1〜現行構成、2026-12-20更新）
+# phone-call 設計メモ（Phase 1〜現行構成、2026-12-20更新）
 
 目的: Xperia Ace III SOG08（povo回線）から、AIが店舗へ在庫・価格確認の電話を
 かけられる基盤を、無料ソフト＋既存機材だけで構築する。
@@ -118,7 +118,7 @@ Piの回線はpovoテザリングで128kbps制限の可能性がある。
   → dial --approved。結果はjobs.dbに文字起こし保存、録音wav/記録md残置。
 - 旧経路 (--transport ssh、pi_bridge --listen/既定逆転送、--allow-no-auth)
   および UDP/JitterBuffer は削除済み。現行は Tailscale直結TCP + token認証
-  + pi_bridge.py --serve 常駐のみ (relay.py BITRATE=16000)。
+  + pi_bridge.py --serve 常駐のみ (audio_relay.py BITRATE=16000)。
 - 状態: テスト発信で通話・音声往復成立 (初回ブチブチ、対策後再テストは
   bridge死亡で無音→常駐化で対策済み)。店舗実発信の前に、対策後構成での
   再テスト発信1回による実音質・エコー・終了検出の確認が残る。

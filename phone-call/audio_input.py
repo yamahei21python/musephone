@@ -19,8 +19,7 @@ import struct
 from collections import deque
 
 from dsp import (dither_frame, frame_rms, pcm_samples as _samples,
-                 FRAME_SAMPLES, TONE_RMS_MIN, TONE_CREST_MAX, TONE_CONC_MIN,  # noqa: F401  再エクスポート
-                 TONE_FREQ_BANDS, spectral_concentration, is_tone_frame)  # noqa: F401  再エクスポート
+                 is_tone_frame)
 
 # --- パラメータ根拠 (test-call4-user.wav 実測) ---
 # 呼出音区間: RMS 6700〜8000、クレストファクタ (peak/RMS) 約2.3、
@@ -71,7 +70,8 @@ SOFT_CLIP = 24000           # これを超えたらtanhで滑らかに圧縮
 HARD_LIMIT = 31000
 
 
-# DFT表・spectral_concentration・is_tone_frame は dsp.py へ移設 (再エクスポート)。
+# DFT表・spectral_concentration・is_tone_frame は dsp.py へ移設。
+# is_tone_frame は既存 import 互換のため残す。
 
 
 def is_speech_frame(samples, rms):

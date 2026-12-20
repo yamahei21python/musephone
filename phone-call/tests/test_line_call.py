@@ -35,26 +35,49 @@ class TestLineDial(unittest.TestCase):
         self.assertEqual(logs[0][0], "line_dial_pi")
 
     def test_remote_dir_env_override(self):
-        import importlib
         name = "山田 太郎"
         done = subprocess.CompletedProcess(
             args=[], returncode=0, stdout="LINE_VOICE_CALL_TAPPED\n",
             stderr="")
         env = {"LINE_FRIEND_NAME": name,
                "MUSEPHONE_PI_DIR": "/opt/musephone/phone-call"}
-        try:
-            with mock.patch.dict(os.environ, env):
-                importlib.reload(line_call)
-                with mock.patch.object(line_call.subprocess, "run",
-                                       return_value=done) as run:
-                    line_call.line_dial(lambda k, d="": None)
-            cmd = run.call_args[0][0]
-            self.assertEqual(
-                cmd[-1],
-                f"LINE_FRIEND_NAME={shlex.quote(name)} "
-                "python3 /opt/musephone/phone-call/line_dial_pi.py")
-        finally:
-            importlib.reload(line_call)
+        with mock.patch.dict(os.environ, env, clear=True):
+            with mock.patch.object(line_call.subprocess, "run",
+                                   return_value=done) as run:
+                line_call.line_dial(lambda k, d="": None)
+        cmd = run.call_args[0][0]
+        self.assertEqual(
+            cmd[-1],
+            f"LINE_FRIEND_NAME={shlex.quote(name)} "
+            "python3 /opt/musephone/phone-call/line_dial_pi.py")
+
+    def test_remote_dir_resolved_lazily_per_call(self):
+        name = "山田 太郎"
+        done = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout="LINE_VOICE_CALL_TAPPED\n",
+            stderr="")
+        base_env = {"LINE_FRIEND_NAME": name}
+        with mock.patch.object(line_call.subprocess, "run",
+                               return_value=done) as run:
+            with mock.patch.dict(os.environ, base_env, clear=True):
+                line_call.line_dial(lambda k, d="": None)
+            with mock.patch.dict(
+                    os.environ,
+                    dict(base_env,
+                         MUSEPHONE_PI_DIR="/opt/musephone/phone-call"),
+                    clear=True):
+                line_call.line_dial(lambda k, d="": None)
+            with mock.patch.dict(os.environ, base_env, clear=True):
+                line_call.line_dial(lambda k, d="": None)
+        cmds = [c[0][0][-1] for c in run.call_args_list]
+        self.assertEqual(cmds, [
+            f"LINE_FRIEND_NAME={shlex.quote(name)} "
+            "python3 ~/musephone/phone-call/line_dial_pi.py",
+            f"LINE_FRIEND_NAME={shlex.quote(name)} "
+            "python3 /opt/musephone/phone-call/line_dial_pi.py",
+            f"LINE_FRIEND_NAME={shlex.quote(name)} "
+            "python3 ~/musephone/phone-call/line_dial_pi.py",
+        ])
 
     def test_ssh_options_include_identity_and_batch_mode(self):
         run, _ = self._run(stdout="LINE_VOICE_CALL_TAPPED\n")

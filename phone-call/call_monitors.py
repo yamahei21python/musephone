@@ -4,8 +4,7 @@
 EchoMute / SilenceMonitor / ScoSilenceMonitor を test_call.py から移設。
 """
 
-# 1音声フレーム長 (20ms)。EchoMute の再生終了見込み積み上げに使用。
-FRAME_DURATION_S = 0.020
+from dsp import FRAME_DURATION_S
 
 
 class EchoMute:

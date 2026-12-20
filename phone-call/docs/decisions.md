@@ -202,7 +202,7 @@
 
 - 旧経路は削除済み (2026-12-20 時点の残置を削除): `test_call.py --transport ssh`、`pi_bridge.py --listen` / 既定逆転送、`--allow-no-auth`、`UdpSender` / `UdpReceiver` / `JitterBuffer`。
 - 現行は Tailscale直結TCP + token認証 + `pi_bridge.py --serve` 常駐のみ。`--serve` で token 必須 (fail-closed)。
-- `relay.py` の TCP は本番採用 (MAX_FRAME_AGE_MS=300)、`BITRATE=16000` 化済み。`codec.py` 切り出し時の既定 `BITRATE=24000` は残置だが、稼働箇所 (`test_call.py` / `pi_bridge.py`) は `OpusCodec(bitrate=16000)` を明示。
+- `audio_relay.py` の TCP は本番採用 (MAX_FRAME_AGE_MS=300)、`BITRATE=16000` 化済み。`codec.py` 切り出し時の既定 `BITRATE=24000` は残置だが、稼働箇所 (`test_call.py` / `pi_bridge.py`) は `OpusCodec(bitrate=16000)` を明示。
 - link_direct.py: VMはtailnet非参加、runtimeプロキシの HTTP CONNECT (port 3130 = Tailscale) のみ。UDP/ICMP不通を実測。SSH逆転送は CONNECT→SSH→逆転送TCPの二重包装、直結は1枚少ない。プロキシ認証情報は環境変数から読みログ・保存しない。token取得のみSSH (`cat ~/.config/musephone/token`)。
 
 ## 12. 未検証・残課題・記述ズレ
@@ -214,7 +214,7 @@
 - コード内記述のズレ (コード値が正)。以下は docs/docstring 修正で解消済み (履歴として残す):
   - [解消済み] DESIGN.md「AGC上限を4->10倍へ上げた」および pi_bridge.py 音量コメント「AGC最大10倍」は旧値。現行 audio_input.GAIN_MAX=32.0 (GAIN_PRIME_MAX=24.0)。→ DESIGN.md は 4->10->32倍へ修正済。
   - [解消済み] DESIGN.md「SCO watchdog: 発信後5秒ノード無しでプロファイル切替試行、12秒で自動切断」は旧仕様。現行 ScoWatchdog は切替を廃止し12秒 timeout のみ (precheck時のみ profile switch)。→ DESIGN.md 修正済。
-  - [解消済み] relay.py docstring/既定 BITRATE=24000 は旧記述。稼働コードは 16000 明示。→ relay.py は BITRATE=16000 化済 (codec.py の既定24000は残置、§11参照)。
+  - [解消済み] audio_relay.py docstring/既定 BITRATE=24000 は旧記述。稼働コードは 16000 明示。→ audio_relay.py は BITRATE=16000 化済 (codec.py の既定24000は残置、§11参照)。
   - [解消済み] audio_input.py 冒頭 docstring「ゲート解放前は無音を返す」は旧記述。現行は微小ディザ返却。→ audio_input.py docstring 修正済。
   - [解消済み] mock_call.py docstring の「相手が店舗名を名乗るまで待機」は旧プロンプト。現行は「名乗りが聞き取れなくても第一声が終わったら挨拶と用件へ進む」。→ mock_call.py docstring 修正済。
   - [解消済み] DESIGN.md の Phase 1.5 節 (2026-12-20時点) は「Live系モデル無し・実接続未検証」とあるが、同ファイル後段に実接続検証済みと訂正あり。gemini_live.py も訂正記載。→ DESIGN.md に「後の節で実接続検証済みと訂正」注記追加済。
@@ -223,7 +223,7 @@
 
 | 節 | 出典 (ファイル・関数/節) |
 |---|---|
-| 1 回線・帯域 | DESIGN.md「128kbps制約への対処」「Phase 1.5 追記」「現行構成」; relay.py 冒頭 docstring・`pack_frame`・`unpack_frame`・`TcpSender`・`TcpReceiver`; pi_bridge.py 冒頭 docstring・`Bridge.__init__`・`Link.send_batch`; link_direct.py 冒頭 docstring・`connect_direct` |
+| 1 回線・帯域 | DESIGN.md「128kbps制約への対処」「Phase 1.5 追記」「現行構成」; audio_relay.py 冒頭 docstring・`TcpSender`・`TcpReceiver`; `musephone.common.framing` `pack_frame`・`unpack_frame`; pi_bridge.py 冒頭 docstring・`Bridge.__init__`・`Link.send_batch`; link_direct.py 冒頭 docstring・`connect_direct` |
 | 2 音声経路・BT/SCO | DESIGN.md「構成」「現行構成」; README-HFP.md「方式の判断」「手順」「落とし穴」; pi_bridge.py 冒頭 docstring・`Bridge.__init__`・`Bridge.on_ctrl`・`Bridge.ensure_hangup`・`Bridge.hangup`・`Bridge.start_recorder`・`Bridge._on_recorder_eof`・`Bridge.start_player`・`Bridge._sync_audio`・`Bridge._sampler_loop`・`Bridge._node_poller`・`Bridge._state_poller`・`Bridge.run`・`main`; test_call.py `Orchestrator` (`SilenceMonitor` / `ScoSilenceMonitor`); tests/test_sco_residual.py `TestBtResetter`・`TestScoSilenceMonitor`; tests/test_sco_watchdog.py `TestScoWatchdog`; tests/test_go_home.py `TestGoHome` |
 | 3 音量制御 | pi_bridge.py `Bridge.pi_metrics`・`Bridge.on_ctrl`・`Bridge._volume_control_async`・`Bridge._sync_audio`; DESIGN.md「追記（2026-12-20夜、反響・応答前発話対策）」; tests/test_volume_control.py `TestParseStreamVolumes`・`TestVolumeKeyPlan`・`TestSendVolumeKeys`・`TestWpctlSinkRemoved`・`TestSettingsMinimizationRemoved` |
 | 4 音声入力 | audio_input.py 冒頭 docstring・定数群 (`SPEECH_RMS_MIN` / `GATE_*` / `RING_FRAMES` / `TARGET_RMS` / `SOFT_CLIP`)・`is_speech_frame`・`GainNormalizer`・`InputProcessor`; dsp.py 定数群 (`TONE_*`)・`spectral_concentration`・`is_tone_frame`; DESIGN.md「追記（2026-12-20夜、反響・応答前発話対策）」; tests/test_audio_input.py `TestInputProcessor`・`TestInternalBoost` |
@@ -233,8 +233,8 @@
 | 8 安全ガード | gemini_live.py `SAFETY_CLAUSES`・`build_system_prompt`・`RealLiveClient`; test_call.py `Orchestrator.__init__`・`Orchestrator.run`・`Orchestrator._run`; pi_bridge.py `Bridge.on_ctrl` (dial guard); jobs.py 冒頭 docstring・`JobQueue.transition`; store_call.py 冒頭 docstring・`cmd_dial`; call.py 冒頭 docstring・`normalize`・`cmd_dial`; DESIGN.md「安全策（必須）」 |
 | 9 ジョブ・保存物 | jobs.py `JobQueue`; store_call.py `cmd_enqueue`・`cmd_approve`・`cmd_show`・`cmd_dial`・`main`; test_call.py `Orchestrator.__init__`・`Orchestrator.live_recv_loop`・`Orchestrator._run`; event_log.py `EventLog`・`sanitize`; pi_bridge.py `Bridge.run`・`load_token`・`main`; README.md「BT・音量の手動操作（スクリプト化済み）」 |
 | 10 計測・観測 | metrics.py `Distribution`・`JitterEstimator`・`SecondSeries`・`TimingTracker`・`TurnTracker`・`StateTransitions`・`render_summary_markdown`・`append_index`; observability.py `parse_*` 群・`SeriesStats`・`SystemSampler`; pi_bridge.py `Bridge._sampler_loop`・`Bridge.pi_metrics`・`Bridge._call_end_snapshot_async`・`Bridge.run`; test_call.py `Orchestrator.send_ping`・`Orchestrator.on_ctrl`・`Orchestrator._sample_tcp_stats`・`Orchestrator._run`; event_log.py `EventLog`・`sanitize`; DESIGN.md「現行構成」 |
-| 11 旧経路 | relay.py 冒頭 docstring・`pack_frame`・`unpack_frame`・`TcpSender`・`TcpReceiver`; link_direct.py 冒頭 docstring・`connect_direct`; DESIGN.md「現行構成」(旧経路コードは削除済み) |
-| 12 未検証・残課題 | DESIGN.md「環境確認結果」「Phase 1.5 追記」「現行構成」; pi_bridge.py `Bridge.__init__`; relay.py 冒頭 docstring・`TcpSender`; audio_input.py 冒頭 docstring・定数群; mock_call.py 冒頭 docstring; gemini_live.py 冒頭 docstring |
+| 11 旧経路 | audio_relay.py 冒頭 docstring・`TcpSender`・`TcpReceiver`; `musephone.common.framing` `pack_frame`・`unpack_frame`; link_direct.py 冒頭 docstring・`connect_direct`; DESIGN.md「現行構成」(旧経路コードは削除済み) |
+| 12 未検証・残課題 | DESIGN.md「環境確認結果」「Phase 1.5 追記」「現行構成」; pi_bridge.py `Bridge.__init__`; audio_relay.py 冒頭 docstring・`TcpSender`; audio_input.py 冒頭 docstring・定数群; mock_call.py 冒頭 docstring; gemini_live.py 冒頭 docstring |
 
 ## 14. 観測面の拡張 (2026-12-20)
 
@@ -310,7 +310,7 @@ LINE発信経路の誤発信防止・放置通話防止・watchdog/終了検知�
 - 発信の安全ガード:
   - `line_call.py` は `--approved` 必須 (無いと exit 2、発信しない)。`approved=True` ハードコード廃止。
   - 友だち名 `LINE_FRIEND_NAME` (VM環境変数、または `--friend NAME`) 必須。未指定は発信前に exit 2。
-  - VM → Pi の SSH リモートコマンドに `LINE_FRIEND_NAME=<quote> python3 ~/musephone-call/line_dial_pi.py` の形で前置して渡す。
+  - VM → Pi の SSH リモートコマンドに `LINE_FRIEND_NAME=<quote> python3 ~/musephone/phone-call/line_dial_pi.py` の形で前置して渡す。
   - `line_call.py` の SSH オプションは `pi_ssh.ssh_base(timeout=25, strict=True, batch=True)` (`-i` は `MUSEPHONE_SSH_KEY` 既定 `~/.ssh/id_ed25519`, `UserKnownHostsFile`, `StrictHostKeyChecking=no`, `BatchMode=yes`, ConnectTimeout=25、ProxyCommand は `MUSEPHONE_SSH_PROXY` で挿入)。`session_connect` は `timeout=20, strict=False, batch=False`。
   - `line_dial_pi.py`: `LINE_FRIEND_NAME` 空なら adb を叩かず return 2。友だち一致は `text`/`desc` 両方。プロフィール画面に本人名が出ていることを確認してから「音声通話」を押す (不一致なら return 1)。「開始」タップ後、通話画面 (マイク/通話中/スピーカー/保留 のいずれか) を確認してから `LINE_VOICE_CALL_TAPPED` を出力 (出なければ return 1)。
   - `line_call.sh`: `set -eu`、`LINE_FRIEND_NAME` 必須＋プロフィール名 verify、hangup は×タップ後に `adb shell am force-stop jp.naver.line.android` を追加。
@@ -357,16 +357,36 @@ LINE発信経路の誤発信防止・放置通話防止・watchdog/終了検知�
 ## 18. musephone/common 集約と配備レイアウト (2026-12-21)
 
 - 共通ロジックを `musephone/common/` に集約 (`adb.py` / `dsp.py` / `framing.py` / `ssh.py` / `tunnel.py`)。
-  `phone-call/` 側の旧モジュール (`android_control.py` の実体は adb、`dsp.py`、`wire.py`、`relay.py` の framing、`pi_ssh.py`、`link_direct.py`) は
-  repo root を `sys.path` に追加する後方互換シムとして残す。`android_control.py` の CLI、`relay.py` の TCP transport、
-  `wire.py` の `BATCH_FRAMES` は `phone-call/` 側に残る。
+  `phone-call/` 側の旧モジュール (`android_control.py` の実体は adb、`dsp.py`、`wire.py`、`pi_ssh.py`、`link_direct.py`) は
+  repo root を `sys.path` に追加する後方互換シムとして残す。`android_control.py` の CLI、`audio_relay.py` の TCP transport
+  (framing 実体は `musephone/common/framing.py`)、`wire.py` の `BATCH_FRAMES` は `phone-call/` 側に残る。
 - 配備レイアウトを `<repo root>/phone-call` に統一 (repo root 例: `~/musephone`)。
   `musephone-bridge.service` は `WorkingDirectory=%h/musephone/phone-call`、
   `ExecStart=/usr/bin/python3 %h/musephone/phone-call/pi_bridge.py --serve --port 19001 --prebuffer-ms 500`。
   `LINE-CALL.md` のパス表記も `~/musephone/phone-call/` に揃えた。ただし実機での新パス配備は未検証
-  (既存 `line_call.py` の `REMOTE_DIR = "~/musephone-call"` と `tests/test_line_call.py` は今回未変更)。
+  (`line_call.py` の `REMOTE_DIR` は `MUSEPHONE_PI_DIR` 環境変数、既定 `~/musephone/phone-call`)。
 - 秘密値混入防止: `scripts/check_secrets.sh` + `.githooks/pre-commit`。有効化は `git config core.hooksPath .githooks`。
   staged/tracked の実値パターン (`sk-` / `AIza` / `ghp_` / `BEGIN ... PRIVATE KEY` / `Authorization: Bearer`) と
   禁止ファイル名を検査し、秘密値本体は出力せずパスと行番号のみ表示、違反時 exit 1。
 - lint: `ruff.toml` (`E4`/`E7`/`E9`/`F`、シムの再エクスポート・`import *`・`E402` を例外)。CI は `scripts/test_all.sh` のみで ruff は載せない。
 - 出典: `musephone/common/`、`phone-call/*.py` シム群、`scripts/check_secrets.sh`、`.githooks/pre-commit`、`ruff.toml`、`.github/workflows/test.yml`、`phone-call/musephone-bridge.service`、`phone-call/LINE-CALL.md`。
+
+## 19. モジュール名・構成の整理 (2026-12-21)
+
+- 旧プロジェクト名を `phone-call` に統一 (`DESIGN.md` 見出し、`call.py` docstring)。
+- TCP transport (`TcpSender` / `TcpReceiver`) は `audio_relay.py`、フレーミング実体 (`pack_frame` / `unpack_frame`) は `musephone/common/framing.py` に統一。
+- 後方互換シム一覧から旧中継モジュールを削除 (シムは `android_control.py` / `pi_ssh.py` / `link_direct.py` / `wire.py` / `dsp.py` のみ)。`audio_relay.py` の TCP transport は `phone-call/` 側に残る。
+- 出典: `phone-call/README.md`、`phone-call/DESIGN.md`、`phone-call/call.py`、`phone-call/audio_relay.py`、`musephone/common/framing.py`。
+
+## 20. 旧 REMOTE_DIR・配備パス表記の更新 (2026-12-21)
+
+- Pi 配備先の旧表記を `~/musephone/phone-call` に統一 (§16 の SSH リモートコマンド表記、§18)。
+- `line_call.py` の `REMOTE_DIR` は `MUSEPHONE_PI_DIR` 環境変数、既定 `~/musephone/phone-call` (§18 の注記を更新)。
+- 出典: `phone-call/line_call.py` (`REMOTE_DIR`)、`phone-call/docs/decisions.md` §16/§18。
+
+## 21. R5 の変更 (2026-12-21)
+
+- `FRAME_DURATION_S` を `musephone/common/dsp.py` へ移動。
+- `resolve_adb` の優先順位を明文化。
+- `dedicated-phone` の `install-service.sh` / `posts_lib.py` を位置基準化。
+- 実機での新パス配備は未検証。

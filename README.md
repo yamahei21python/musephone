@@ -24,7 +24,8 @@ Tailscale tailnet, plus a phone-style voice conversation system on top of it
 │    ↑ ADB over Tailscale                                      │
 │    │   adb は HTTP CONNECT を話せないので、TCP フォワーダが    │
 │    │   127.0.0.1:15555 → tailnet プロキシ(3130) → 端末:5555   │
-│  [VM] phone-bridge/phone.py / forwarder.py / watchdog.py      │
+│  [VM] dedicated-phone/phone-bridge/                          │
+│       phone.py / forwarder.py / watchdog.py                  │
 │    ├ 画面の読み取りは OCR ではなく uiautomator dump            │
 │    ├ 操作できるアプリは許可リスト制（X / 設定 / Tailscale）    │
 │    └ 操作数と時間の上限で自動停止（AUTO-STOP）                 │
@@ -57,7 +58,7 @@ Tailscale tailnet, plus a phone-style voice conversation system on top of it
 | パス | 内容 |
 |---|---|
 | `musephone/` | 共通層（`common/adb.py` = ADB UI操作、`common/dsp.py`、`common/framing.py` = Pi⇔VM フレーミング、`common/ssh.py`、`common/tunnel.py`）。phone-call 側の旧名モジュールは後方互換シム |
-| `dedicated-phone/phone-bridge/` | ADB 越しの端末操作。`phone.py`（操作）、`forwarder.py`（CONNECT 中継）、`watchdog.py`（監視）、`posts_lib.py` / `x_search.py`（X の収集） |
+| `dedicated-phone/phone-bridge/` | ADB 越しの端末操作。`phone.py`（操作）、`forwarder.py`（CONNECT 中継）、`watchdog.py`（監視）、`posts_lib.py` / `x_search.py`（X の収集）。配備先: `~/musephone/dedicated-phone/phone-bridge/`（実機未検証） |
 | `phone-call/` | 専用端末を「電話」として使う音声会話システム。`README.md` にモジュール構成・セットアップ、`DESIGN.md` に設計、`docs/decisions.md` に実測根拠 |
 | `scripts/` | `test_all.sh`（全 suite 実行）、`check_secrets.sh`（秘密値・禁止ファイル検査） |
 | `voice-conversation/voice-system/` | 音声会話の本体。`queue_server.py`（台帳）、`relay/relay.py`（端末側の中継）、`client.html`（通話クライアント）、`voice_worker.py`（STT＋相槌） |

@@ -36,7 +36,7 @@
 | `call_monitors.py` | 通話しきい値モニタ（EchoMute / SilenceMonitor / ScoSilenceMonitor の純ロジック） |
 | `ws_framing.py` | WebSocket フレーミング純関数（RFC6455 client、フレーム解析/生成） |
 | `conversation_control.py` | 待機ナレーション破棄、挨拶フォールバック |
-| `relay.py` | TCPフレーミング（pack/unpack）、TcpSender/TcpReceiver |
+| `audio_relay.py` | TCP transport（TcpSender/TcpReceiver）。フレーミング実体は `musephone/common/framing.py` |
 | `wire.py` | Pi⇔VMフレーミング送受信（FrameChannel、100msバッチ） |
 | `codec.py` | Opusコーデック（libopus ctypes + PCMモック、ライブラリ自動解決） |
 | `link_direct.py` | Tailscale直結TCP（プロキシCONNECT経由） |
@@ -62,11 +62,11 @@
 
 ### シムとレイアウト
 
-`android_control.py` / `pi_ssh.py` / `link_direct.py` / `wire.py` / `relay.py`（`framing` 部分）/
+`android_control.py` / `pi_ssh.py` / `link_direct.py` / `wire.py` /
 `dsp.py` は後方互換シム。実体はリポジトリルートの `musephone/common/*`
 （`adb.py` / `ssh.py` / `tunnel.py` / `framing.py` / `dsp.py`）。シムが repo root を
 `sys.path` に追加するため、`musephone/` が `phone-call/` と同居している必要がある。
-`android_control.py` の CLI、`relay.py` の TCP transport、`wire.py` の `BATCH_FRAMES` は
+`android_control.py` の CLI、`audio_relay.py` の TCP transport、`wire.py` の `BATCH_FRAMES` は
 `phone-call/` 側に残る。
 
 ## BT・音量の手動操作（スクリプト化済み）

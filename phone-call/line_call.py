@@ -20,8 +20,13 @@ import sys
 from test_call import Orchestrator
 from pi_ssh import ssh_base
 
-REMOTE_DIR = os.environ.get("MUSEPHONE_PI_DIR", "~/musephone/phone-call")
+DEFAULT_REMOTE_DIR = "~/musephone/phone-call"
 SSH_TIMEOUT = 180
+
+
+def _remote_dir():
+    """リモート配置ディレクトリを遅延解決する。"""
+    return os.environ.get("MUSEPHONE_PI_DIR", DEFAULT_REMOTE_DIR)
 
 
 def _ssh_cmd():
@@ -35,7 +40,7 @@ def line_dial(log):
         raise RuntimeError("LINE_FRIEND_NAME 未設定")
     remote = (
         f"LINE_FRIEND_NAME={shlex.quote(name)} "
-        f"python3 {REMOTE_DIR}/line_dial_pi.py")
+        f"python3 {_remote_dir()}/line_dial_pi.py")
     r = subprocess.run(
         _ssh_cmd() + [remote],
         capture_output=True, text=True, timeout=SSH_TIMEOUT)

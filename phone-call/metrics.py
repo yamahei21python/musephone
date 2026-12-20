@@ -13,6 +13,8 @@ import json
 import math
 import os
 
+from dsp import FRAME_DURATION_S
+
 
 def _percentile(sorted_vals, q):
     if not sorted_vals:
@@ -261,7 +263,7 @@ class TurnTracker:
             turn = {
                 "ai_start_s": round(self._ai_start, 3),
                 "ai_end_s": round(self._ai_last, 3),
-                "ai_audio_s": round(self._ai_frames * 0.020, 3),
+                "ai_audio_s": round(self._ai_frames * FRAME_DURATION_S, 3),
                 "turn_complete_s": round(t, 3),
             }
             if self._pending_user:

@@ -29,11 +29,11 @@ _REPO_ROOT = os.path.abspath(
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from musephone.common.adb import AdbTarget  # noqa: E402
+from musephone.common.adb import AdbTarget, resolve_adb  # noqa: E402
 
 BASE = Path(__file__).resolve().parent
 CFG = json.loads((BASE / "config.json").read_text())
-ADB = str(BASE.parent / "platform-tools" / "adb")
+ADB = resolve_adb(BASE)
 SERIAL = CFG["serial"]
 INTERVAL = CFG.get("check_interval_seconds", 45)
 LOGDIR = BASE / "logs"

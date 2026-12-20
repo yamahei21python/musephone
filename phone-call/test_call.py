@@ -23,7 +23,7 @@ from gemini_live import (RealLiveClient,
                          connect_with_retry, mask_handle,
                          parse_server_message, resample_24k_to_16k)
 from codec import OpusCodec
-from dsp import FRAME_SAMPLES
+from dsp import FRAME_DURATION_S, FRAME_SAMPLES
 from wire import BATCH_FRAMES, TYPE_AUDIO, FrameChannel
 from event_log import EventLog, sanitize
 from audio_input import InputProcessor, dither_frame
@@ -560,7 +560,7 @@ class Orchestrator:
                     except Exception:
                         break
                     if i < len(buffered) - 1:
-                        time.sleep(0.02)
+                        time.sleep(FRAME_DURATION_S)
                 # 続きを促す。ただし応答前 (ゲート解放前) は促し自体が
                 # 呼出音への発話を引き起こすため送らない (job=10)。
                 # handle再開なら文脈は残り、新規接続でも台本が名乗り

@@ -1,5 +1,7 @@
 import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from musephone.common import adb
@@ -125,6 +127,53 @@ class ForceStopTest(unittest.TestCase):
 
         self.assertEqual(adb.force_stop("pkg", adb_fn=fake), 0)
         self.assertEqual(calls, [("shell", "am", "force-stop", "pkg")])
+
+
+class ResolveAdbTest(unittest.TestCase):
+    def test_phone_adb_wins(self):
+        env = {"PHONE_ADB": "/custom/adb",
+               "MUSEPHONE_PLATFORM_TOOLS": "/pt"}
+        self.assertEqual(adb.resolve_adb(env=env), "/custom/adb")
+
+    def test_platform_tools_env(self):
+        env = {"MUSEPHONE_PLATFORM_TOOLS": "/opt/platform-tools"}
+        self.assertEqual(
+            adb.resolve_adb(env=env), "/opt/platform-tools/adb")
+
+    def test_sibling_platform_tools_path(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            bridge = root / "phone-bridge"
+            bridge.mkdir()
+            pt = root / "platform-tools"
+            pt.mkdir()
+            exe = pt / "adb"
+            exe.write_text("")
+            self.assertEqual(
+                adb.resolve_adb(base_dir=str(bridge), env={}, home=str(root)),
+                str(exe))
+
+    def test_legacy_vm_path(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            base = root / "app"
+            base.mkdir()
+            legacy = root / "workspace" / "tools" / "platform-tools"
+            legacy.mkdir(parents=True)
+            exe = legacy / "adb"
+            exe.write_text("")
+            self.assertEqual(
+                adb.resolve_adb(base_dir=str(base), env={}, home=str(root)),
+                str(exe))
+
+    def test_fallback_to_path_adb(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            base = root / "app"
+            base.mkdir()
+            self.assertEqual(
+                adb.resolve_adb(base_dir=str(base), env={}, home=str(root)),
+                "adb")
 
 
 if __name__ == "__main__":

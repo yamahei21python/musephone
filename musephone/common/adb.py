@@ -12,6 +12,36 @@ UI_XML_PATH = "/sdcard/ui.xml"
 HOME_KEYEVENT = 3
 
 
+def resolve_adb(base_dir=None, env=None, home=None):
+    """adb 実行ファイルのパスを解決する。
+
+    優先順:
+    1. 環境変数 PHONE_ADB（そのまま返す）
+    2. 環境変数 MUSEPHONE_PLATFORM_TOOLS + "/adb"
+    3. base_dir の兄弟 <base_dir>/../platform-tools/adb（存在時）
+    4. <home>/workspace/tools/platform-tools/adb（旧VM配置・存在時）
+    5. PATH 上の "adb"
+    """
+    env = os.environ if env is None else env
+    if env.get("PHONE_ADB"):
+        return env["PHONE_ADB"]
+    pt = env.get("MUSEPHONE_PLATFORM_TOOLS")
+    if pt:
+        return os.path.join(pt, "adb")
+    if base_dir is None:
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+    sibling = os.path.normpath(
+        os.path.join(base_dir, "..", "platform-tools", "adb"))
+    if os.path.exists(sibling):
+        return sibling
+    if home is None:
+        home = os.path.expanduser("~")
+    legacy = os.path.join(home, "workspace", "tools", "platform-tools", "adb")
+    if os.path.exists(legacy):
+        return legacy
+    return "adb"
+
+
 def adb(*args, timeout=30):
     """adb コマンドを実行し stdout を返す。失敗時は RuntimeError。"""
     r = subprocess.run(["adb"] + list(args), capture_output=True,
@@ -272,12 +302,13 @@ class AdbTarget:
     """特定の adb 実行ファイル/端末シリアルに紐付いた adb ランナー。"""
 
     def __init__(self, adb_path="adb", serial=None, reconnect=None,
-                 on_event=None, connect_timeout=60):
+                 on_event=None, connect_timeout=60, retry_delay=2.0):
         self.adb_path = adb_path
         self.serial = serial
         self.reconnect = self.connect if reconnect is None else reconnect
         self.on_event = on_event
         self.connect_timeout = connect_timeout
+        self.retry_delay = retry_delay
 
     def _cmd(self, args, use_serial=True):
         cmd = [self.adb_path]
@@ -289,7 +320,7 @@ class AdbTarget:
         """adb を実行し CompletedProcess を返す。
 
         rc≠0 かつ stderr が DEVICE_DOWN かつ retry なら、on_event 通知 →
-        reconnect() → 2秒待ち → 同じコマンドを1回だけ再実行する。
+        reconnect() → retry_delay 待ち → 同じコマンドを1回だけ再実行する。
         """
         cmd = self._cmd(args, use_serial=use_serial)
         kw = {"capture_output": True, "timeout": timeout}
@@ -300,7 +331,8 @@ class AdbTarget:
             if self.on_event:
                 self.on_event("auto_reconnect", during=args[0] if args else "")
             self.reconnect()
-            time.sleep(2)
+            if self.retry_delay:
+                time.sleep(self.retry_delay)
             r = subprocess.run(cmd, **kw)
         return r
 
@@ -315,9 +347,13 @@ class AdbTarget:
         return r.stdout
 
     def connect(self, timeout=None):
+        if not self.serial:
+            return None
         return self.run("connect", self.serial, use_serial=False,
                         retry=False, timeout=timeout or self.connect_timeout)
 
     def disconnect(self, timeout=20):
+        if not self.serial:
+            return None
         return self.run("disconnect", self.serial, use_serial=False,
                         retry=False, timeout=timeout)

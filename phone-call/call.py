@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""musephone-call: ADB経由の発信制御 (Phase 1)
+"""phone-call: ADB経由の発信制御 (Phase 1)
 
 安全策:
 - 既定は dry-run。実発信には --execute と --approved の両方が必須。

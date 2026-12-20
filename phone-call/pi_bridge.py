@@ -38,7 +38,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from codec import OpusCodec
-from dsp import FRAME_SAMPLES, FRAME_MS
+from dsp import FRAME_SAMPLES, FRAME_MS, FRAME_DURATION_S
 from wire import FrameChannel, TYPE_AUDIO, BATCH_FRAMES
 from event_log import EventLog, sanitize
 from metrics import JitterEstimator, TimingTracker
@@ -501,7 +501,7 @@ class Bridge:
             except Exception as e:
                 log("player write error", e)
                 return
-            next_t += 0.020
+            next_t += FRAME_DURATION_S
             delay = next_t - time.monotonic()
             if delay > 0:
                 time.sleep(delay)

@@ -12,9 +12,11 @@ import os
 import re
 import subprocess
 import time
+from pathlib import Path
 
-# Override on a non-standard layout; the default matches the VM workspace.
-PHONE = os.environ.get("PHONE_PY", "/home/user/workspace/tools/phone-bridge/phone.py")
+# Override on a non-standard layout; default is phone.py next to this file.
+# 実機での新パス配備は未検証。
+PHONE = os.environ.get("PHONE_PY") or str(Path(__file__).resolve().parent / "phone.py")
 
 UI_LABELS = {
     "返信", "リポスト", "いいねする", "インプレッション数", "ブックマーク", "共有",

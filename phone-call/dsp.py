@@ -10,6 +10,7 @@ from musephone.common.dsp import *  # noqa: F401,F403
 from musephone.common.dsp import (  # noqa: F401
     SAMPLE_RATE,
     FRAME_MS,
+    FRAME_DURATION_S,
     FRAME_SAMPLES,
     TONE_RMS_MIN,
     TONE_CREST_MAX,

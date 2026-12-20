@@ -8,6 +8,7 @@ import struct
 
 SAMPLE_RATE = 16000
 FRAME_MS = 20
+FRAME_DURATION_S = FRAME_MS / 1000.0
 FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1000  # 320
 
 # --- トーン判定 (呼出音カット) パラメータ ---
