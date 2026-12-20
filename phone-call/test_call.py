@@ -33,6 +33,8 @@ from conversation_control import (ConversationStageTracker,
 from metrics import (JitterEstimator, SecondSeries, StateTransitions,
                      TimingTracker, TurnTracker, clock_offset)
 from session_connect import connect_to_pi
+from link_direct import PI_HOST
+from net_diag import ByteRateTracker, PingTracker, run_ss_ti
 import report
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -275,6 +277,14 @@ class Orchestrator:
         self._live_audio_buffer = []  # 再接続中の相手音声 (上限付き)
         self.bridge_bytes_sent = 0
         self.bridge_bytes_recv = 0
+        # 回線観測 (VM側): 秒次帯域・ping RTT/loss・TCP統計 (追加のみ)
+        self.byte_rate = ByteRateTracker()
+        self.ping_stats = PingTracker()
+        self.tcp_stats = None
+        self.tcp_stats_samples = []
+        self._last_ping_at = None
+        self._last_tcp_stats_at = None
+        self._tcp_stats_inflight = False
 
     def now(self):
         return time.monotonic() - self.t0
@@ -333,10 +343,16 @@ class Orchestrator:
 
     def send_ping(self):
         """VM/Pi時計ずれ推定用ping (pongでclock_syncを記録)。"""
+        wall = time.time()
         try:
-            self.send_ctrl({"cmd": "ping", "vm_send_wall": time.time()})
+            self.send_ctrl({"cmd": "ping", "vm_send_wall": wall})
         except Exception as e:
             self.log("ping_error", e)
+            return
+        self._last_ping_at = wall
+        ps = getattr(self, "ping_stats", None)
+        if ps is not None:
+            ps.note_ping(wall)
 
     def send_batch(self, payloads):
         self.ai_send_stats.note_batch(self.now())
@@ -444,11 +460,15 @@ class Orchestrator:
     def on_ctrl(self, obj):
         # pongは計測専用。詳細はclock_syncイベントに集約しctrlログは省く
         if obj.get("event") == "pong":
+            now_wall = time.time()
             self.clock_sync = clock_offset(
                 obj["vm_send_wall"], obj["pi_recv_wall"],
-                obj["pi_send_wall"], time.time())
+                obj["pi_send_wall"], now_wall)
             self.elog.emit("clock_sync", self.clock_sync)
             self.log("clock_sync", self.clock_sync)
+            ps = getattr(self, "ping_stats", None)
+            if ps is not None and "vm_send_wall" in obj:
+                ps.note_pong(obj["vm_send_wall"], now_wall)
             return
         self.log("ctrl", obj)
         ev = obj.get("event")
@@ -890,6 +910,20 @@ class Orchestrator:
         self.log("dial_requested", self.number[-4:])
         deadline = self.now() + MAX_SECONDS + 60
         while not self.call_ended.is_set() and self.now() < deadline:
+            # 回線観測: 秒次帯域・5秒毎ping・10秒毎TCP統計 (計測のみ)
+            self.byte_rate.note(self.now(), self.bridge_bytes_sent,
+                                self.bridge_bytes_recv)
+            wall_now = time.time()
+            last_ping = getattr(self, "_last_ping_at", None)
+            if last_ping is None or wall_now - last_ping >= 5.0:
+                self.send_ping()
+            last_tcp = getattr(self, "_last_tcp_stats_at", None)
+            if not getattr(self, "_tcp_stats_inflight", False) and \
+                    (last_tcp is None or wall_now - last_tcp >= 10.0):
+                self._last_tcp_stats_at = wall_now
+                self._tcp_stats_inflight = True
+                threading.Thread(target=self._sample_tcp_stats,
+                                 daemon=True).start()
             if self.offhook_at is not None and \
                     self.now() - self.offhook_at > MAX_SECONDS:
                 self.log("auto_stop_hangup")
@@ -927,6 +961,10 @@ class Orchestrator:
                 break
             time.sleep(0.5)
         self.call_ended.wait(timeout=15)
+        ps = getattr(self, "ping_stats", None)
+        ping_summary = ps.summary() if ps is not None else None
+        if ping_summary is not None:
+            self.elog.emit("ping_summary", ping_summary)
         time.sleep(2)  # 最後の音声・文字起こしを拾う
         try:
             self.send_ctrl({"cmd": "stop"})
@@ -947,6 +985,21 @@ class Orchestrator:
                      self.stage_tracker.summary())
         self.save()
         return 1 if self.failure_reason else 0
+
+    def _sample_tcp_stats(self):
+        """別スレッドで ss -tin を取得し保持・emitする (失敗は無視)。"""
+        try:
+            s = run_ss_ti(PI_HOST)
+            if isinstance(s, dict):
+                self.tcp_stats = s
+                self.tcp_stats_samples.append(s)
+                if len(self.tcp_stats_samples) > 60:
+                    del self.tcp_stats_samples[:-60]
+                self.elog.emit("tcp_stats", s)
+        except Exception:
+            pass
+        finally:
+            self._tcp_stats_inflight = False
 
     def conversation_established(self):
         """会話成立条件: ゲート解放 + 相手発話の文字起こしがあること。

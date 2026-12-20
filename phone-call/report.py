@@ -62,6 +62,12 @@ def build_summary(orch):
         "errors": orch.errors,
         "user_frames": orch.user_frames,
         "ai_frames": orch.ai_frames,
+        "bandwidth_bps": (getattr(orch, "byte_rate", None).summary()
+                          if getattr(orch, "byte_rate", None) else None),
+        "ping": (getattr(orch, "ping_stats", None).summary()
+                 if getattr(orch, "ping_stats", None) else None),
+        "tcp_stats": getattr(orch, "tcp_stats", None),
+        "tcp_stats_samples": getattr(orch, "tcp_stats_samples", []),
     })
 
 
