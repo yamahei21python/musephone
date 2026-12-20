@@ -322,13 +322,24 @@ class Bridge:
                 return
             self.dialed = True
             self.external = True
-            self.watchdog.timeout_after = 45.0
+            # ADB UI操作 (LINE起動・友だち検索・プロフィール・開始) の最大所要を
+            # 吸収するため120秒。external_dial_done 受信後に45秒へ短縮して再計測。
+            self.watchdog.timeout_after = 120.0
             self.timing.mark("dial_received", self.now())
             self.watchdog.start(time.monotonic())
             self.timing.mark("dial_sent", self.now())
             self.elog.emit("arm_external", {})
             self.link.send_ctrl({"event": "dial_sent", "rc": 0,
                                  "external": True})
+        elif cmd == "external_dial_done":
+            # VM側の外部発信UI操作が完了した通知。SCOノード待ち45秒を
+            # dial完了後から計測し直す (external で未dialedなら無視)。
+            if self.external and self.dialed:
+                self.watchdog.timeout_after = 45.0
+                self.watchdog.start(time.monotonic())
+                self.timing.mark("external_dial_done", self.now())
+                self.elog.emit("external_dial_done", {})
+                log("external dial done: watchdog 45s")
         elif cmd == "hangup":
             self.timing.mark("hangup_received", self.now())
             self.hangup()
@@ -341,11 +352,22 @@ class Bridge:
         self.stop = True
 
     def ensure_hangup(self):
-        """発信済みで通話が残っていれば必ず切断する (放置通話防止)。"""
+        """発信済みで通話が残っていれば必ず切断する (放置通話防止)。
+
+        external (LINE VoIP等) は mCallState=0 のままなので call_state() に
+        頼らず、dialed なら必ず hangup する。
+        """
+        if getattr(self, "external", False):
+            if self.dialed:
+                self.hangup()
+            return
         _android.ensure_hangup(self.dialed, call_state, self.hangup, log=log)
 
     def hangup(self):
-        _android.hangup(log=log)
+        if getattr(self, "external", False):
+            _android.hangup_line(log=log)
+        else:
+            _android.hangup(log=log)
 
     def try_profile_switch(self):
         """実体は bt.try_profile_switch (precheck用)。"""
