@@ -30,7 +30,6 @@ import secrets
 import re
 import signal
 import socket
-import struct
 import subprocess
 import sys
 import threading
@@ -38,7 +37,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from relay import OpusCodec, FRAME_SAMPLES
-from wire import FrameChannel, TYPE_AUDIO, TYPE_CTRL
+from wire import FrameChannel, TYPE_AUDIO
 from event_log import EventLog, sanitize
 from metrics import JitterEstimator, TimingTracker
 from observability import SystemSampler

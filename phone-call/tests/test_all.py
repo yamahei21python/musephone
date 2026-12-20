@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """Phase 1.5 自動テスト。実行: python3 -m unittest discover -s tests -v"""
-import math
 import os
-import struct
 import sys
 import time
 import unittest
@@ -14,21 +12,7 @@ import codec
 import jobs
 import gemini_live
 import call as callmod
-
-
-def tone_pcm(seconds=1.0, freq=440, rate=16000, amp=10000):
-    n = int(seconds * rate)
-    return struct.pack(f"<{n}h",
-                       *[int(amp * math.sin(2 * math.pi * freq * i / rate))
-                         for i in range(n)])
-
-
-def rms(pcm):
-    n = len(pcm) // 2
-    if n == 0:
-        return 0
-    s = struct.unpack(f"<{n}h", pcm[:n * 2])
-    return math.sqrt(sum(x * x for x in s) / n)
+from helpers import tone_pcm_seconds as tone_pcm, rms
 
 
 @unittest.skipUnless(codec.opus_available(), "libopus が見つからない")

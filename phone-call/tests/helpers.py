@@ -16,6 +16,21 @@ def tone_pcm(freq=400, amp=9000, frames=1):
     return struct.pack(f"<{len(out)}h", *out)
 
 
+def tone_pcm_seconds(seconds=1.0, freq=440, rate=16000, amp=10000):
+    n = int(seconds * rate)
+    return struct.pack(f"<{n}h",
+                       *[int(amp * math.sin(2 * math.pi * freq * i / rate))
+                         for i in range(n)])
+
+
+def rms(pcm):
+    n = len(pcm) // 2
+    if n == 0:
+        return 0
+    s = struct.unpack(f"<{n}h", pcm[:n * 2])
+    return math.sqrt(sum(x * x for x in s) / n)
+
+
 def speech_like_pcm(amp=3000, frames=1):
     # 基本周波数150Hz+倍音の合成 (発話様、集中度は低め)
     out = []

@@ -11,7 +11,6 @@
 - ヘッダ 12byte: magic(2) ver(1) type(1) seq(4) timestamp_ms(4)
 - コーデックは差し替え可能: OpusCodec (libopus ctypes) / PcmMockCodec。
 """
-import ctypes
 import socket
 import struct
 import threading
