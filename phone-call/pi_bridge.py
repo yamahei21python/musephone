@@ -194,6 +194,7 @@ class Bridge:
         # 観測面拡充: Piシステム/BTリンク/Android/ネットワーク定期記録
         self.sampler = SystemSampler(get_mac=connected_mac)
         self.capture_btmon = capture_btmon
+        self._call_end_reported = False
         self._profile_last = None
         self.btmon = BtmonCapture(raw_dir, suffix) if capture_btmon else None
         if self.btmon is not None:
@@ -221,6 +222,8 @@ class Bridge:
             "volume_control": self.volume_control,
             "errors": self.pi_errors,
             "observability": self.sampler.summary(),
+            "telephony": self.sampler.telephony,
+            "call_end_snapshots": self.sampler.call_end_snapshots,
         }
 
     # ---- VM -> Pi ----
@@ -466,13 +469,38 @@ class Bridge:
                        {"when": "session_start",
                         "states": self.sampler.service_snapshot(
                             "session_start")})
+        tick = 0
         while not self._poll_stop.is_set():
             try:
                 snap = self.sampler.sample()
                 self.elog.emit("system_stats", snap)
             except Exception as e:
                 self._err("sampler_error", e)
+            tick += 1
+            if tick % 3 == 0:  # 15秒毎に電波状態/通話状態を記録
+                try:
+                    tsnap = self.sampler.telephony_snapshot()
+                    if tsnap:
+                        self.elog.emit("telephony", tsnap)
+                except Exception as e:
+                    self._err("telephony_error", e)
             self._poll_stop.wait(5.0)
+
+    def _call_end_snapshot_async(self, when):
+        """通話終了理由の手がかりを別スレッドで1回だけ記録する。"""
+        if not self.capture_btmon:
+            return  # 本番経路のみ (テスト/デバッグではadbを叩かない)
+        if self._call_end_reported:
+            return
+        self._call_end_reported = True
+
+        def _go():
+            try:
+                snap = self.sampler.call_end_snapshot(when)
+                self.elog.emit("call_end_snapshot", snap)
+            except Exception as e:
+                self._err("call_end_snapshot_error", e)
+        threading.Thread(target=_go, daemon=True).start()
 
     def _volume_control_async(self, sink):
         """通話中音量制御を別スレッドで1回だけ実行する (反響対策)。
@@ -566,6 +594,7 @@ class Bridge:
                         _android.android_snapshot_async(self, "offhook")
                     elif state == 0 and last_state == 2:
                         self.timing.mark("call_idle", self.now())
+                        self._call_end_snapshot_async("call_idle")
                     log("call_state:", state)
                     self.elog.emit("call_state", {"state": state})
                     self.link.send_ctrl({"event": "call_state",
@@ -617,6 +646,7 @@ class Bridge:
             go_home()
             self.elog.emit("go_home", {"when": "session_end"})
             log("bridge ending, stats:", self.stats)
+            self._call_end_snapshot_async("session_end")
             pi_metrics = self.pi_metrics()
             self.elog.emit("session_end", {"stats": self.stats,
                                            "dialed": self.dialed,

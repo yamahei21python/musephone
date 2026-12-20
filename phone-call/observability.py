@@ -90,6 +90,95 @@ def parse_audio_route(text):
     return m.group(1) if m else None
 
 
+_DISCONNECT_LINE_RE = re.compile(
+    r"disconnect\s*(?:cause|reason)|disconnectcause", re.IGNORECASE)
+_DISCONNECT_CODE_RE = re.compile(r"\b([A-Z][A-Z0-9_]{2,})\b")
+_NETWORK_TYPES = ("NR", "LTE", "HSPA+", "HSPA", "HSUPA", "HSDPA", "UMTS",
+                  "WCDMA", "EDGE", "GPRS", "GSM", "CDMA", "EVDO")
+_NETWORK_TYPE_RE = re.compile(
+    r"\b(" + "|".join(re.escape(x) for x in _NETWORK_TYPES) + r")\b")
+
+
+def _call_duration_seconds(text):
+    """connectTime と切断/終了時刻から通話秒数を計算できる場合だけ返す。
+
+    タイムスタンプの単位が不明な端末があるため、差分が極端に大きい場合は
+    ミリ秒とみなし、それ以外は秒として扱う。値が無い/負なら None。
+    """
+    m_c = re.search(r"connectTime\s*[=:]\s*(\d+)", text or "")
+    if not m_c:
+        return None
+    m_e = re.search(
+        r"(?:disconnectTime|endTime|hangupTime)\s*[=:]\s*(\d+)", text)
+    if not m_e:
+        return None
+    start, end = int(m_c.group(1)), int(m_e.group(1))
+    diff = end - start
+    if diff < 0:
+        return None
+    if start >= 10 ** 9 or diff > 3600:
+        return round(diff / 1000.0, 1)
+    return float(diff)
+
+
+def parse_telecom_end(text):
+    """'dumpsys telecom' から通話終了の手がかりを抽出する (純粋パーサ)。
+
+    端末により出力形式が異なるため寛容な正規表現で拾う。取得できない
+    項目は None / 空リスト。秘密情報 (番号等) は使わない。
+    """
+    text = text or ""
+    states = []
+    for st in re.findall(r"\bstate=([A-Z_]+)", text):
+        if st not in states:
+            states.append(st)
+    disconnect_causes = []
+    for line in text.splitlines():
+        if not _DISCONNECT_LINE_RE.search(line):
+            continue
+        codes = _DISCONNECT_CODE_RE.findall(line)
+        entries = [c for c in codes if not c.startswith("DISCONNECT")]
+        if not entries:
+            entries = [line.strip()[:160]]
+        for e in entries:
+            if e not in disconnect_causes:
+                disconnect_causes.append(e)
+        if len(disconnect_causes) >= 20:
+            break
+    return {
+        "states": states,
+        "disconnect_causes": disconnect_causes,
+        "call_duration": _call_duration_seconds(text),
+        "audio_route": parse_audio_route(text),
+    }
+
+
+def parse_telephony_signal(text):
+    """'dumpsys telephony.registry' から電波状態と通話状態を抽出する。"""
+    text = text or ""
+    m = re.search(r"\blevel=(\d+)", text)
+    level = int(m.group(1)) if m else None
+    m = re.search(r"(-?\d+)\s*dBm", text)
+    dbm = int(m.group(1)) if m else None
+    m = re.search(r"\basu=(\d+)", text)
+    asu = int(m.group(1)) if m else None
+    network_type = None
+    for line in text.splitlines():
+        if "mServiceState" in line:
+            mt = _NETWORK_TYPE_RE.search(line)
+            if mt:
+                network_type = mt.group(1)
+                break
+    if network_type is None:
+        m = re.search(r"mNetworkType=(\w+)", text)
+        if m:
+            network_type = m.group(1)
+    m = re.search(r"mCallState=(\d+)", text)
+    call_state = int(m.group(1)) if m else None
+    return {"level": level, "dbm": dbm, "asu": asu,
+            "network_type": network_type, "call_state": call_state}
+
+
 def parse_bt_profile_state(text):
     """dumpsys bluetooth_manager 等からHFP接続状態らしい行を抽出。"""
     if not text:
@@ -157,6 +246,8 @@ class SystemSampler:
         self.samples = 0
         self.service_states = {}
         self.android_snapshots = []
+        self.telephony = None
+        self.call_end_snapshots = []
 
     def sample(self):
         self.samples += 1
@@ -228,7 +319,28 @@ class SystemSampler:
             self.android_snapshots.append(snap)
         return snap
 
+    def telephony_snapshot(self):
+        """Android側の電波状態/通話状態 (dumpsys telephony.registry)。"""
+        out = _run(["adb", "shell", "dumpsys", "telephony.registry"],
+                   timeout=5)
+        snap = parse_telephony_signal(out)
+        self.stats.add("signal_level", snap.get("level"))
+        self.stats.add("signal_asu", snap.get("asu"))
+        self.telephony = snap
+        return snap
+
+    def call_end_snapshot(self, when):
+        """通話終了理由の手がかり (dumpsys telecom)。上限10件保持。"""
+        out = _run(["adb", "shell", "dumpsys", "telecom"], timeout=10)
+        parsed = parse_telecom_end(out)
+        snap = {"when": when, **parsed}
+        if len(self.call_end_snapshots) < 10:
+            self.call_end_snapshots.append(snap)
+        return snap
+
     def summary(self):
         return {"samples": self.samples, "series": self.stats.summary(),
                 "service_states": self.service_states,
-                "android_snapshots": self.android_snapshots}
+                "android_snapshots": self.android_snapshots,
+                "telephony": self.telephony,
+                "call_end_snapshots": self.call_end_snapshots}
