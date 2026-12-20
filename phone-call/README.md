@@ -29,11 +29,16 @@
 | `pi_bridge.py` | Pi側ブリッジ常駐（SCO録音/再生、発信、音量制御、BT再接続） |
 | `gemini_live.py` | Gemini Live接続、台本プロンプト、想定語彙、再接続 |
 | `audio_input.py` | 呼出音カット、ゲート判定、AGC（内部増幅） |
+| `dsp.py` | PCM純関数（RMS、微小ディザ） |
 | `conversation_control.py` | 待機ナレーション破棄、挨拶フォールバック |
-| `relay.py` / `link_direct.py` | Opus中継と直結TCP |
+| `relay.py` | TCPフレーミング（pack/unpack）、TcpSender/TcpReceiver |
+| `wire.py` | Pi⇔VMフレーミング送受信（FrameChannel、100msバッチ） |
+| `codec.py` | Opusコーデック（libopus ctypes + PCMモック、ライブラリ自動解決） |
+| `link_direct.py` | Tailscale直結TCP（プロキシCONNECT経由） |
 | `jobs.py` | 承認ガード付きジョブキュー（SQLite） |
 | `metrics.py` / `event_log.py` / `observability.py` | 計測サマリ、構造化ログ、観測 |
 | `call.py` | ADB発信制御CLI（dry-run既定） |
+| `docs/decisions.md` | 決定事項・実測根拠の索引（コード読解前の参照用） |
 
 ## 安全ルール
 
@@ -64,7 +69,11 @@
 4. サーバ側で環境変数を設定する:
    - `GEMINI_API_KEY`: Gemini APIキー
    - `MUSEPHONE_PI_HOST`: Piの到達可能アドレス
-   - `MUSEPHONE_PI_USER`: PiのSSHユーザー名
+   - `MUSEPHONE_PI_USER`: PiのSSHユーザー名（token取得用）
+   - `MUSEPHONE_OPUS_LIB`: libopusのパス（任意。省略時は自動解決）
+5. libopus が必要（`codec.py`）。Linux は `libopus.so.0`（例: `libopus0`）、
+   macOS は互換ライブラリ（`brew install opus` 等、`libopus.0.dylib`）を
+   自動解決する。見つからない場合のみ `MUSEPHONE_OPUS_LIB` で明示指定する。
 
 ## テスト
 
