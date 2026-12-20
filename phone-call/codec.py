@@ -9,7 +9,7 @@ import ctypes
 import ctypes.util
 import os
 
-from dsp import SAMPLE_RATE, FRAME_MS, FRAME_SAMPLES
+from dsp import SAMPLE_RATE, FRAME_SAMPLES
 
 # 注意: ここは 24000 のまま残す。DESIGN.md の 16kbps と不一致だが、
 # 実通話の既定値として使われてきたため変更しない (稼働箇所は

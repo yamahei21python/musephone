@@ -2,7 +2,6 @@
 """時間計測・ログ強化 (2026-12-20) のモックテスト。実発信なし。"""
 import json
 import os
-import sys
 import tempfile
 import unittest
 
@@ -159,7 +158,7 @@ class TestOrchestratorSummary(unittest.TestCase):
                  os.path.join(test_call.HERE, f"test-metrics-summary-{stamp}.md"),
                  os.path.join(test_call.HERE, "test-metrics-summary.json"),
                  os.path.join(test_call.HERE, "test-metrics-summary.md"),
-                 os.path.join(test_call.HERE, f"test-metrics-events.jsonl")]
+                 os.path.join(test_call.HERE, "test-metrics-events.jsonl")]
         try:
             for p in paths:
                 self.assertTrue(os.path.exists(p), p)

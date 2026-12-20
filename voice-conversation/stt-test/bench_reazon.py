@@ -1,9 +1,11 @@
-import sys, time, resource
+import sys
+import time
+import resource
 
 path = sys.argv[1]
 precision = sys.argv[2] if len(sys.argv) > 2 else "int8"
 
-from reazonspeech.k2.asr import load_model, transcribe, audio_from_path
+from reazonspeech.k2.asr import load_model, transcribe, audio_from_path  # noqa: E402
 
 t0 = time.time()
 model = load_model(device="cpu", precision=precision, language="ja")

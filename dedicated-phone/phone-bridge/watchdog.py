@@ -93,7 +93,6 @@ def reconnect():
 
 def main():
     log(f"watchdog started (serial={SERIAL}, target={CFG['phone_ip']}:{CFG['phone_port']})")
-    fwd_proc = None
     fwd_log = None
     last_state = None
     last_heartbeat = 0
@@ -110,7 +109,7 @@ def main():
                     except OSError:
                         pass
                 fwd_log = open(BASE / "forwarder.log", "ab")
-                fwd_proc = subprocess.Popen(
+                subprocess.Popen(
                     [sys.executable, str(BASE / "forwarder.py"),
                      "--target-host", CFG["phone_ip"],
                      "--target-port", str(CFG["phone_port"]),

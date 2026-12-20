@@ -244,16 +244,47 @@ def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p = sub.add_parser("begin"); p.add_argument("--max-actions", type=int, default=30); p.add_argument("--max-seconds", type=int, default=600); p.set_defaults(fn=cmd_begin)
-    p = sub.add_parser("end"); p.set_defaults(fn=cmd_end)
-    p = sub.add_parser("status"); p.set_defaults(fn=cmd_status)
-    p = sub.add_parser("shot"); p.set_defaults(fn=cmd_shot)
-    p = sub.add_parser("dump"); p.set_defaults(fn=cmd_dump)
-    p = sub.add_parser("tap"); p.add_argument("x", type=int); p.add_argument("y", type=int); p.set_defaults(fn=cmd_tap)
-    p = sub.add_parser("swipe"); p.add_argument("x1", type=int); p.add_argument("y1", type=int); p.add_argument("x2", type=int); p.add_argument("y2", type=int); p.add_argument("ms", type=int, nargs="?", default=300); p.set_defaults(fn=cmd_swipe)
-    p = sub.add_parser("key"); p.add_argument("name"); p.set_defaults(fn=cmd_key)
-    p = sub.add_parser("launch"); p.add_argument("app"); p.set_defaults(fn=cmd_launch)
-    p = sub.add_parser("input-text"); p.add_argument("text"); p.set_defaults(fn=cmd_input_text)
+    p = sub.add_parser("begin")
+    p.add_argument("--max-actions", type=int, default=30)
+    p.add_argument("--max-seconds", type=int, default=600)
+    p.set_defaults(fn=cmd_begin)
+
+    p = sub.add_parser("end")
+    p.set_defaults(fn=cmd_end)
+
+    p = sub.add_parser("status")
+    p.set_defaults(fn=cmd_status)
+
+    p = sub.add_parser("shot")
+    p.set_defaults(fn=cmd_shot)
+
+    p = sub.add_parser("dump")
+    p.set_defaults(fn=cmd_dump)
+
+    p = sub.add_parser("tap")
+    p.add_argument("x", type=int)
+    p.add_argument("y", type=int)
+    p.set_defaults(fn=cmd_tap)
+
+    p = sub.add_parser("swipe")
+    p.add_argument("x1", type=int)
+    p.add_argument("y1", type=int)
+    p.add_argument("x2", type=int)
+    p.add_argument("y2", type=int)
+    p.add_argument("ms", type=int, nargs="?", default=300)
+    p.set_defaults(fn=cmd_swipe)
+
+    p = sub.add_parser("key")
+    p.add_argument("name")
+    p.set_defaults(fn=cmd_key)
+
+    p = sub.add_parser("launch")
+    p.add_argument("app")
+    p.set_defaults(fn=cmd_launch)
+
+    p = sub.add_parser("input-text")
+    p.add_argument("text")
+    p.set_defaults(fn=cmd_input_text)
 
     a = ap.parse_args()
     a.fn(a)

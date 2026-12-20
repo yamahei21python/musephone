@@ -7,7 +7,6 @@ import tempfile
 import unittest
 from unittest import mock
 
-import helpers
 from helpers import FakeLink, make_bridge
 import gemini_live
 import pi_bridge

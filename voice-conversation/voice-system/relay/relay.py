@@ -34,7 +34,13 @@ JSON line to the log. The client page has no console that survives a
 hang-up, so this is how a dropped call gets explained after the fact.
 Credential-shaped fields are masked before they are written.
 """
-import json, os, re, sqlite3, sys, time, traceback
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+import traceback
 from hmac import compare_digest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -106,7 +112,8 @@ def init_db():
         created_at REAL NOT NULL,
         updated_at REAL NOT NULL)""")
     conn.execute("CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT)")
-    conn.commit(); conn.close()
+    conn.commit()
+    conn.close()
 
 def result_view(r):
     """Client-facing shape for a finished job, mirroring the VM queue's
@@ -213,7 +220,8 @@ class H(BaseHTTPRequestHandler):
             out = {"stopped": bool(flag and flag["v"] == "1"),
                    "counts": {r["state"]: r["c"] for r in rows},
                    "unread_results": unread}
-            conn.close(); return self._send(200, out)
+            conn.close()
+            return self._send(200, out)
         if p == "/results/unread":
             rows = conn.execute("SELECT * FROM jobs WHERE state='done' ORDER BY id").fetchall()
             conn.close()
@@ -233,12 +241,14 @@ class H(BaseHTTPRequestHandler):
                 log_event(f"pruned {len(stack) - len(fresh)} expired live token(s)")
             if not fresh:
                 conn.execute("DELETE FROM kv WHERE k='live_tokens'")
-                conn.commit(); conn.close()
+                conn.commit()
+                conn.close()
                 return self._send(404, {"error": "no_token"})
             entry = fresh.pop(0)  # FIFO: oldest fresh token first, single-use.
             conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('live_tokens', ?)",
                          (json.dumps(fresh),))
-            conn.commit(); conn.close()
+            conn.commit()
+            conn.close()
             log_event(f"pending live token handed to the client ({len(fresh)} left)")
             return self._send(200, {"token_name": entry.get("token_name")})
         if p == "/token/state":
@@ -267,9 +277,11 @@ class H(BaseHTTPRequestHandler):
             try:
                 with open(os.path.join(BASE, "debug.pcm"), "rb") as f:
                     data = f.read()
-                conn.close(); return self._send(200, data, "application/octet-stream")
+                conn.close()
+                return self._send(200, data, "application/octet-stream")
             except OSError:
-                conn.close(); return self._send(404, {"error": "no_debug_audio"})
+                conn.close()
+                return self._send(404, {"error": "no_debug_audio"})
         if p == "/transcript":
             row = conn.execute("SELECT v FROM kv WHERE k='transcript'").fetchone()
             conn.close()
@@ -278,7 +290,8 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, {"id": None, "text": None})
         if p == "/blob":
             data = b"0" * (1024 * 1024)
-            conn.close(); return self._send(200, data, "application/octet-stream")
+            conn.close()
+            return self._send(200, data, "application/octet-stream")
         conn.close()
         return self._send(404, {"error": "not_found"})
 
@@ -330,55 +343,67 @@ class H(BaseHTTPRequestHandler):
             record.update(mask_fields(fields if isinstance(fields, dict) else {}))
             log_event(json.dumps(record, ensure_ascii=False, sort_keys=True))
             return self._send(200, {"ok": True})
-        conn = db(); now = time.time()
+        conn = db()
+        now = time.time()
         if p == "/jobs":
             payload = body.get("payload")
             if not isinstance(payload, dict):
                 payload = {}
             instr = payload.get("instruction", "")
             if body.get("kind", "task") == "task" and not str(instr).strip():
-                conn.close(); return self._send(400, {"error": "instruction_required"})
+                conn.close()
+                return self._send(400, {"error": "instruction_required"})
             cjid = body.get("client_job_id") or f"relay-{now:.0f}-{os.getpid()}"
             cur = conn.execute("SELECT id, state FROM jobs WHERE client_job_id=?", (cjid,))
             row = cur.fetchone()
             if row:
-                conn.close(); return self._send(200, {"id": row["id"], "state": row["state"], "deduped": True})
+                conn.close()
+                return self._send(200, {"id": row["id"], "state": row["state"], "deduped": True})
             try:
                 cur = conn.execute(
                     "INSERT INTO jobs(client_job_id, kind, payload, state, created_at, updated_at) VALUES(?,?,?,?,?,?)",
                     (cjid, body.get("kind", "task"), json.dumps(payload), "new", now, now))
-                conn.commit(); jid = cur.lastrowid
+                conn.commit()
+                jid = cur.lastrowid
             except sqlite3.IntegrityError:
                 # Concurrent POST with the same client_job_id won the race.
                 conn.rollback()
                 row = conn.execute("SELECT id, state FROM jobs WHERE client_job_id=?", (cjid,)).fetchone()
-                conn.close(); return self._send(200, {"id": row["id"], "state": row["state"], "deduped": True})
+                conn.close()
+                return self._send(200, {"id": row["id"], "state": row["state"], "deduped": True})
             conn.close()
             return self._send(201, {"id": jid, "state": "new"})
         if p.startswith("/results/") and p.endswith("/ack"):
             jid = p.split("/")[2]
             cur = conn.execute("UPDATE jobs SET state='acked', updated_at=? WHERE id=? AND state='done'", (now, jid))
-            conn.commit(); n = cur.rowcount; conn.close()
+            conn.commit()
+            n = cur.rowcount
+            conn.close()
             return self._send(200 if n else 404, {"acked": bool(n)})
         if p == "/sync/taken":
             ids = body.get("client_job_ids") or []
             for cjid in ids:
                 conn.execute("UPDATE jobs SET state='taken', updated_at=? WHERE client_job_id=? AND state='new'", (now, cjid))
-            conn.commit(); conn.close(); return self._send(200, {"ok": True})
+            conn.commit()
+            conn.close()
+            return self._send(200, {"ok": True})
         if p == "/sync/transcript":
             text = str(body.get("text") or "").strip()
             if not text:
-                conn.close(); return self._send(400, {"error": "empty_text"})
+                conn.close()
+                return self._send(400, {"error": "empty_text"})
             entry = {"id": f"{time.time():.3f}", "text": text}
             conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES ('transcript', ?)",
                          (json.dumps(entry, ensure_ascii=False),))
-            conn.commit(); conn.close()
+            conn.commit()
+            conn.close()
             return self._send(200, {"stored": True})
         if p == "/sync/result":
             cjid = body.get("client_job_id")
             cur = conn.execute("UPDATE jobs SET state='done', result=?, updated_at=? WHERE client_job_id=? AND state IN ('new','taken')",
                                (json.dumps(body.get("result") or {}), now, cjid))
-            conn.commit(); n = cur.rowcount
+            conn.commit()
+            n = cur.rowcount
             if not n:
                 # Idempotent re-push: a result that is already stored is a
                 # success, not an error (the poller may retry after a crash
@@ -393,15 +418,19 @@ class H(BaseHTTPRequestHandler):
         if p == "/sync/state":
             stopped = "1" if body.get("stopped") else "0"
             conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('queue_stopped', ?)", (stopped,))
-            conn.commit(); conn.close()
+            conn.commit()
+            conn.close()
             return self._send(200, {"ok": True, "stopped": stopped == "1"})
         if p == "/sync/purge_acked":
             conn.execute("DELETE FROM jobs WHERE state='acked'")
-            conn.commit(); conn.close(); return self._send(200, {"ok": True})
+            conn.commit()
+            conn.close()
+            return self._send(200, {"ok": True})
         if p == "/sync/token":
             name = body.get("token_name")
             if not isinstance(name, str) or not name.startswith("auth_tokens/") or len(name) > 200:
-                conn.close(); return self._send(400, {"error": "bad_token_name"})
+                conn.close()
+                return self._send(400, {"error": "bad_token_name"})
             # Mailbox is a small FIFO stack (cap 5): each Live (re)connect
             # consumes one token, so a stocked stack lets the client heal
             # across reconnects without waiting for the next deposit.
@@ -417,14 +446,17 @@ class H(BaseHTTPRequestHandler):
             stack = stack[-5:]
             conn.execute("INSERT OR REPLACE INTO kv(k, v) VALUES('live_tokens', ?)",
                          (json.dumps(stack),))
-            conn.commit(); conn.close()
+            conn.commit()
+            conn.close()
             log_event(f"live token deposited via /sync/token (stack: {len(stack)})")
             return self._send(200, {"stored": True, "stack": len(stack)})
         if p == "/session/start":
-            conn.close(); return self._send(201, {"session_id": "relay-local", "stopped": False})
+            conn.close()
+            return self._send(201, {"session_id": "relay-local", "stopped": False})
         if p == "/session/stop":
             unread = conn.execute("SELECT COUNT(*) c FROM jobs WHERE state='done'").fetchone()["c"]
-            conn.close(); return self._send(200, {"stopped": True, "unread_results_retained": unread})
+            conn.close()
+            return self._send(200, {"stopped": True, "unread_results_retained": unread})
         conn.close()
         return self._send(404, {"error": "not_found"})
 

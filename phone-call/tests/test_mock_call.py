@@ -1,6 +1,4 @@
 """待機ゲートのオフラインテスト（ネットワーク不要）。"""
-import os
-import sys
 import unittest
 
 import helpers  # noqa: F401

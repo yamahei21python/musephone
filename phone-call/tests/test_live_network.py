@@ -5,7 +5,6 @@
 実発信はしない。接続は1回、短時間のみ。
 """
 import os
-import sys
 import time
 import unittest
 

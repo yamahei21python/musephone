@@ -12,7 +12,6 @@
 import json
 import math
 import os
-import time
 
 
 def _percentile(sorted_vals, q):
@@ -51,7 +50,8 @@ class Distribution:
         if not self.vals:
             return {"count": self.count}
         s = sorted(self.vals)
-        r = lambda x: round(x, ndigits) if x is not None else None
+        def r(x):
+            return round(x, ndigits) if x is not None else None
         return {
             "count": self.count,
             "mean": r(sum(s) / len(s)),

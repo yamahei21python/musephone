@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """ホーム画面開始・終了 (本人恒常指示 2026-12-20) のテスト。"""
 import os
-import sys
 import unittest
 from unittest import mock
 

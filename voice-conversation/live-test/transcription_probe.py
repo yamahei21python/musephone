@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Verify that Live tokens now carry transcription config: a spoken reply
 should arrive with serverContent.outputTranscription text alongside audio."""
-import asyncio, json, subprocess, sys, time
+import asyncio
+import json
+import subprocess
+import sys
+import time
 
 import websockets
 import websockets.client as _ws_client

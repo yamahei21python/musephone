@@ -1,9 +1,12 @@
-import sys, time, re, resource
+import sys
+import time
+import re
+import resource
 import torch
 
 torch.set_num_threads(2)
 path = sys.argv[1]
-from funasr import AutoModel
+from funasr import AutoModel  # noqa: E402
 
 t0 = time.time()
 model = AutoModel(model="FunAudioLLM/SenseVoiceSmall", hub="hf", device="cpu", disable_update=True)

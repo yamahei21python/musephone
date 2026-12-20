@@ -25,7 +25,7 @@ import time
 import urllib.parse
 import urllib.request
 
-from dsp import resample_24k_to_16k  # 再エクスポート (既存 import 互換)
+from dsp import resample_24k_to_16k  # noqa: F401  再エクスポート (既存 import 互換)
 from ws_framing import encode_frame, try_take_frame
 
 sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")

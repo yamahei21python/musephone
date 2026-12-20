@@ -5,12 +5,19 @@
 # --- 資格情報・実行時データ -------------------------------------------
 .env
 .env.*
+!.env.example
+!.env.sample
+*.env
+*.pem
+*.key
+id_rsa*
+!.id_rsa*.pub
+.netrc
+musephone.env
 .auth_token
 .gemini_key
 .token
-*.db
-*.db-wal
-*.db-shm
+*.db*
 *.log
 *.pcm
 *.zip
@@ -49,8 +56,10 @@ recordings/
 tmp-*
 state.json
 search_state.json
-last_shot.png
 logs/
 venv/
 **/venv/
-*.png
+last_shot.png
+step[0-9]*-*.png
+fail-*.png
+xperia-*.png

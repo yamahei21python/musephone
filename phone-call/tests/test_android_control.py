@@ -8,7 +8,6 @@ import tempfile
 import unittest
 from unittest import mock
 
-import helpers
 from helpers import make_xml
 from musephone.common import adb as _adb
 import android_control as ac

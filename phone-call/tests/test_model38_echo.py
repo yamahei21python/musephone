@@ -6,8 +6,6 @@ thinkingLevel非対応 (setup 1007拒否を実測) のためthinking指定なし
 反響対策の音量制御は tests/test_volume_control.py 参照
 (settings最小化は実音量に効かず廃止、通話中音量キー方式へ)。
 """
-import os
-import sys
 import unittest
 
 import helpers  # noqa: F401

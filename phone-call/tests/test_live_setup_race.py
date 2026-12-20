@@ -1,12 +1,9 @@
 """Live setup競合 (store-call-1) の回帰テスト。実ネットワークなし。"""
-import os
 import struct
-import sys
 import unittest
 
 import helpers  # noqa: F401
 
-import gemini_live
 from gemini_live import RealLiveClient, connect_with_retry
 
 JOB = {"owner": "依頼者", "questions": [], "system_prompt": "テスト"}

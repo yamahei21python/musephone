@@ -8,7 +8,6 @@ from unittest import mock
 
 import helpers  # noqa: F401
 import line_call
-import test_call
 from test_call import Orchestrator
 
 

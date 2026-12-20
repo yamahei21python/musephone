@@ -9,9 +9,7 @@ job=10 (応答なし発信): 呼出中にLive切断→再接続時の継続指�
      まで破棄し、会話記録・段階判定に入れない。
 """
 import base64
-import os
 import struct
-import sys
 import threading
 import time
 import unittest

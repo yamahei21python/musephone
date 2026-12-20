@@ -2,7 +2,6 @@
 """回線観測 (net_diag + Orchestrator計測追加) のモックテスト。実通信なし。"""
 import os
 import subprocess
-import time
 import unittest
 from unittest import mock
 

@@ -10,7 +10,7 @@ from unittest import mock
 import helpers  # noqa: F401
 
 import android
-import bt
+import bt  # noqa: F401
 import bt_control
 import volume_control
 from bt_control import BtControl, mask_mac

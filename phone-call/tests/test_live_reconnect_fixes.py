@@ -4,7 +4,6 @@ import time
 import unittest
 from unittest import mock
 
-import helpers
 from helpers import FakeLive as _FakeLive
 
 import test_call

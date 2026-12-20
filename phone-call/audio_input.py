@@ -19,8 +19,8 @@ import struct
 from collections import deque
 
 from dsp import (dither_frame, frame_rms, pcm_samples as _samples,
-                 FRAME_SAMPLES, TONE_RMS_MIN, TONE_CREST_MAX, TONE_CONC_MIN,
-                 TONE_FREQ_BANDS, spectral_concentration, is_tone_frame)
+                 FRAME_SAMPLES, TONE_RMS_MIN, TONE_CREST_MAX, TONE_CONC_MIN,  # noqa: F401  再エクスポート
+                 TONE_FREQ_BANDS, spectral_concentration, is_tone_frame)  # noqa: F401  再エクスポート
 
 # --- パラメータ根拠 (test-call4-user.wav 実測) ---
 # 呼出音区間: RMS 6700〜8000、クレストファクタ (peak/RMS) 約2.3、

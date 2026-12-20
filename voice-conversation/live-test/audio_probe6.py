@@ -11,7 +11,12 @@ MODE=manual   : token disables automatic detection; the probe sends
 
 Env: PCM_FILE (raw s16le 16 kHz), MODE.
 """
-import asyncio, base64, json, os, subprocess, sys
+import asyncio
+import base64
+import json
+import os
+import subprocess
+import sys
 
 import websockets
 import websockets.client as _ws_client

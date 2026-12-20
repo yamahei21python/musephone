@@ -2,7 +2,11 @@
 """Instrumented audio probe v2: waits for setupComplete, logs every
 message shape the server returns, paces audio at realtime, and sends
 audioStreamEnd after the utterance."""
-import asyncio, base64, json, subprocess, sys, time
+import asyncio
+import base64
+import json
+import subprocess
+import sys
 
 import websockets
 import websockets.client as _ws_client

@@ -5,7 +5,11 @@ EXACT message shape the phone client uses:
 Question under test: does the server hear it (inputTranscription /
 toolCall / spoken reply), or is this shape silently ignored?
 """
-import asyncio, base64, json, subprocess, sys, time
+import asyncio
+import base64
+import json
+import subprocess
+import sys
 
 import websockets
 import websockets.client as _ws_client

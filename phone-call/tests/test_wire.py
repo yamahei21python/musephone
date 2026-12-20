@@ -1,6 +1,5 @@
 """wire.FrameChannel の送受信テスト (socketpair、実ネットワークなし)。"""
 import json
-import os
 import socket
 import threading
 import time

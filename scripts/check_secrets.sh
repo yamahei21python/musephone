@@ -1,5 +1,5 @@
 #!/bin/sh
-# staged/tracked ファイルの秘密値・禁止ファイル検出。
+# staged/index 全体の秘密値・禁止ファイル検出。
 # 秘密値そのものは出力せず、パスと行番号だけを出す。
 # 違反があれば exit 1、無ければ exit 0。
 set -u
@@ -13,13 +13,6 @@ cd "$root" || exit 2
 status=0
 
 staged=$(git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMR)
-if [ -n "$staged" ]; then
-    files="$staged"
-    from_index=1
-else
-    files=$(git -c core.quotepath=false ls-files)
-    from_index=0
-fi
 tracked=$(git -c core.quotepath=false ls-files)
 all_names=$(printf '%s\n%s\n' "$staged" "$tracked" | sed '/^$/d' | sort -u)
 
@@ -29,7 +22,12 @@ while IFS= read -r path; do
     base=${path##*/}
     bad=0
     case "$base" in
-        .env|.env.*|.auth_token|.gemini_key|state.json|search_state.json|*.log|*.jsonl|*.png)
+        .env.example|.env.sample|*.env.example|*.env.sample|*.pub)
+            bad=0 ;;
+        .env|.env.*|*.env|.netrc|id_rsa*|*.pem|*.key|\
+        .auth_token|.gemini_key|state.json|search_state.json|\
+        *.log|*.jsonl|*.db*|*.wav|*.pcm|*.opus|\
+        last_shot.png|step[0-9]*-*.png|fail-*.png|xperia-*.png)
             bad=1 ;;
     esac
     case "/$path/" in
@@ -44,24 +42,26 @@ $all_names
 EOF
 
 # 実値パターン (プレースホルダや短いサンプルは対象外)
-patterns='sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}|ghp_[A-Za-z0-9]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|Authorization: Bearer [A-Za-z0-9._~+/=-]{16,}'
+patterns='sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{10,}|GOCSPX-[A-Za-z0-9_-]{10,}|ya29\.[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|hf_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{20,}|tskey-[A-Za-z0-9_-]{10,}|[Aa]uthorization: [Bb]earer [A-Za-z0-9._~+/=-]{16,}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|-----BEGIN PGP PRIVATE KEY BLOCK-----'
 
+# index 全体を検査。index 版が無ければ作業ツリーを読む。
 while IFS= read -r file; do
     [ -n "$file" ] || continue
-    if [ "$from_index" = 1 ]; then
-        git show ":$file" 2>/dev/null \
-            | grep -n -I -E -e "$patterns" \
-            | awk -v f="$file" -F: '{print f ":" $1}' >&2
-        hits=$(git show ":$file" 2>/dev/null | grep -c -I -E -e "$patterns")
-    else
-        [ -f "$file" ] || continue
-        grep -n -I -E -e "$patterns" -- "$file" 2>/dev/null \
-            | awk -v f="$file" -F: '{print f ":" $1}' >&2
-        hits=$(grep -c -I -E -e "$patterns" -- "$file" 2>/dev/null)
+    hits=$( { if git show ":$file" >/dev/null 2>&1; then
+                  git show ":$file"
+              elif [ -f "$file" ]; then
+                  cat -- "$file"
+              else
+                  :
+              fi; } \
+        | grep -n -I -E -e "$patterns" \
+        | awk -v f="$file" -F: '{print f ":" $1}' )
+    if [ -n "$hits" ]; then
+        printf '%s\n' "$hits" >&2
+        status=1
     fi
-    [ "${hits:-0}" -gt 0 ] && status=1
 done <<EOF
-$files
+$tracked
 EOF
 
 exit "$status"

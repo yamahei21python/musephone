@@ -3,7 +3,6 @@ import tempfile
 import unittest
 from unittest import mock
 
-import helpers
 from helpers import FakeLink
 import observability
 import pi_bridge

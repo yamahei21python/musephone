@@ -10,9 +10,6 @@ AudioService実音量に効かないと実測で判明 (VOICE_CALL 7/7・BT_SCO
 ゲート閾値450に届かず会話不成立だったため、目標値は6へ見直し、
 現在値が目標未満なら音量キー上げで戻す方式にした。
 """
-import json
-import os
-import sys
 import unittest
 from unittest import mock
 

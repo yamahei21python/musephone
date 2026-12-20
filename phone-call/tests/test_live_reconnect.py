@@ -1,13 +1,10 @@
 """Live切断対策 (job=6) + 観測面拡充のテスト。実ネットワークなし。"""
 import argparse
-import os
-import sys
 import unittest
 from unittest import mock
 
 import helpers  # noqa: F401
 
-import gemini_live
 import observability
 import store_call
 from conversation_control import ConversationStageTracker
