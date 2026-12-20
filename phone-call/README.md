@@ -40,6 +40,10 @@
 | `net_diag.py` | ネットワーク診断（`ss -ti` のTCP統計、秒次帯域、定期pingのRTT/loss） |
 | `echo_metrics.py` | エコー相関の時系列計算（ダウンサンプル、窓別相関、最大相関） |
 | `call.py` | ADB発信制御CLI（dry-run既定） |
+| `line_call.py` | LINE通話テストの入口（`--approved` と `LINE_FRIEND_NAME` 必須、external 発信フック） |
+| `line_dial_pi.py` | Pi側LINE発信のADB UI操作（名前一致・プロフィール/通話画面検証） |
+| `line_call.sh` | LINE発信/終了のシェル一括操作（`LINE_FRIEND_NAME` 必須、hangup は force-stop） |
+| `LINE-CALL.md` | LINE音声通話の発信手順・安全ガード・未検証点 |
 | `docs/decisions.md` | 決定事項・実測根拠の索引（コード読解前の参照用） |
 
 ## 観測・ログ

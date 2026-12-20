@@ -13,6 +13,11 @@
   誤って他者へかけない。
 - 操作はPi経由ADB。一連の動作はホーム画面で開始しホーム画面で終わる（恒常ルール）。
 - 初回テストはBluetooth/AI音声接続なしの発信のみ。音声経路接続は次段階。
+- 発信ガード（2026-12-20 追加）:
+  - `line_call.py` は `--approved` 必須（無ければ exit 2、発信しない）。`approved=True` のハードコードは廃止。
+  - 友だち名 `LINE_FRIEND_NAME`（VM環境変数、または `--friend NAME`）必須。未指定は発信前に exit 2。
+  - `line_call.sh` は `LINE_FRIEND_NAME` 必須＋プロフィール名 verify。未設定なら発信しない。
+  - VM → Pi の SSH リモートコマンドには `LINE_FRIEND_NAME=<quote> python3 ~/musephone-call/line_dial_pi.py` の形で前置して渡す。
 
 ## 手順
 
@@ -26,12 +31,14 @@
      座標固定に頼らず、タップ後はスクショ/UIダンプで
      プロフィール画面に遷移したことを確認してから次へ進む。
 4. プロフィール画面下部の「音声通話」をタップする。
+   タップ前にプロフィール画面に本人名が出ていることを確認（不一致なら中止）。
 5. 確認ダイアログ「（本人名）と音声通話を開始しますか？」が出る。
    「開始」をタップする。
    - スクショ: `xperia-now2.png`（開始ダイアログ、23:40撮影）
    - 「開始」ボタン座標: 約 x=485, y=830（720x1496）。
      「キャンセル」は左側。押し間違えないこと。
 6. 発信後画面をスクショで確認する（Pi `/tmp/xperia-call.png` に保存した実績）。
+   通話画面（マイク/通話中/スピーカー/保留 のいずれか）を確認してから発信完了とする。
 7. 通話終了後はホーム画面に戻す。
 
 ## ADBコマンド例（Pi上で実行）
@@ -57,21 +64,70 @@ adb exec-out screencap -p > /tmp/xperia-call.png
   「開始」を押して初めて発信される。
 - LINE通話の音声がBluetooth SCO経由でPiに取れるかは未検証
   （Android VoIP標準ではSCO想定）。AI音声接続時に確認する。
+  乗らない場合はSCOノード未出現で watchdog timeout になる。実機確認待ち。
 - 発信は本人の明示指示がある場合のみ。テストでも再発信は勝手にしない。
+- 座標固定より UI 検証優先:
+  - 友だち一致は `text`/`desc` 両方で照合。
+  - プロフィール画面に本人名が出ていることを確認してから「音声通話」を押す（不一致なら return 1）。
+  - 「開始」タップ後、通話画面（マイク / 通話中 / スピーカー / 保留 のいずれか）を確認してから `LINE_VOICE_CALL_TAPPED` を出力（出なければ return 1）。
+  - `LINE_FRIEND_NAME` 空なら adb を叩かず return 2。
+- hangup は LINE では `force-stop` 方式:
+  - LINE VoIP は telephony の `mCallState` に乗らず `keyevent 6` も効かない。
+  - Pi `Bridge.hangup()` は external 時に `android.hangup_line()` = `adb shell am force-stop jp.naver.line.android`。
+  - `Bridge.ensure_hangup()` は external では `call_state` を見ずに `dialed` なら必ず hangup を呼ぶ。
+  - `line_call.sh` の hangup も×タップ後に `adb shell am force-stop jp.naver.line.android` を追加。
+- watchdog 2段階:
+  - `arm_external` 時点の `ScoWatchdog.timeout_after` は 120秒（ADB UI操作を吸収）。
+  - VM の external dial hook 成功後に `{"cmd": "external_dial_done"}` ctrl を送り、Pi は watchdog を `timeout_after=45.0` に再設定し `dial_at` を再スタート（SCOノード待ち45秒を dial 完了後から計測）。timing mark `external_dial_done`。
+- 無応答・終了検知:
+  - VM `Orchestrator` の `SilenceMonitor.no_answer_after` は external 時 150秒（通常 90秒のまま）。
+  - SCO ノードが一度出た後に消えたら、external では `gate_released` 前でも通話終了扱い（`external_call_ended_nodes_gone`）。応答前なら `failure_reason="external_ended_before_gate"`。
 
 ## 関連
 
 - 経緯・判定は `PHASE2-LOG.md` の 2026-12-20 23:40 JST の項。
 - oFono D-Bus修正（HandsfreeAudioAgent登録許可）適用済み・dry-run成功も同項に記録。
 
-## スクリプト（2026-12-20 23:43 JST 作成）
+## スクリプト（2026-12-20 23:43 JST 作成、同日 安全ガード改訂）
 
-`line_call.sh`（VM `~/workspace/musephone-call/`、Pi `~/musephone-call/`）。
-ホーム→LINE→友だち→下の本人（250,840）→音声通話（288,1205）→開始（485,830）を一括実行。
-各ステップでスクショ保存（Pi `/tmp/line-call-steps/`）＋UIダンプのキーワード検証、
-失敗したらその場で止まる。
+対象: VM `~/workspace/musephone-call/`、Pi `~/musephone-call/`。
+
+### line_call.py（VM側・会話テスト付き発信の入口）
 
 ```sh
-~/musephone-call/line_call.sh call    # 発信（本人指示がある場合のみ）
-~/musephone-call/line_call.sh hangup  # 終了してホームに戻す
+LINE_FRIEND_NAME="本人名" python3 line_call.py --approved
+# または
+python3 line_call.py --approved --friend "本人名"
 ```
+
+- `--approved` 必須（無いと exit 2、発信しない）。`approved=True` ハードコードは廃止。
+- `LINE_FRIEND_NAME`（VM環境変数）または `--friend NAME` 必須。未指定は発信前に exit 2。
+- VM → Pi の SSH リモートコマンドに `LINE_FRIEND_NAME=<quote> python3 ~/musephone-call/line_dial_pi.py` の形で前置して渡す。
+- SSH オプションは `session_connect` と同等:
+  `-i ~/.ssh/id_ed25519`、`UserKnownHostsFile`、`StrictHostKeyChecking=no`、`BatchMode=yes`、`ConnectTimeout=25`。ProxyCommand は `MUSEPHONE_SSH_PROXY` で挿入。
+- external dial hook 成功後に `{"cmd": "external_dial_done"}` ctrl を送る。
+
+### line_dial_pi.py（Pi側・ADB UI操作）
+
+- `LINE_FRIEND_NAME` 空なら adb を叩かず return 2。
+- 友だち一致は `text`/`desc` 両方。プロフィール画面に本人名が出ていることを確認してから「音声通話」を押す（不一致なら return 1）。
+- 「開始」タップ後、通話画面（マイク / 通話中 / スピーカー / 保留 のいずれか）を確認してから `LINE_VOICE_CALL_TAPPED` を出力（出なければ return 1）。
+
+### line_call.sh（シェル一括操作）
+
+```sh
+LINE_FRIEND_NAME="本人名" ./line_call.sh call     # 発信（本人指示がある場合のみ）
+LINE_FRIEND_NAME="本人名" ./line_call.sh hangup   # 終了してホームに戻す
+```
+
+- `set -eu`。`LINE_FRIEND_NAME` 必須＋プロフィール名 verify。未設定なら発信しない。
+- ホーム→LINE→友だち→本人行→音声通話→開始 を一括実行。各ステップでスクショ保存（Pi `/tmp/line-call-steps/`）＋UIダンプ検証、失敗したらその場で止まる。
+- 座標固定より UI 検証優先（テキスト/desc 一致＋本人名確認＋通話画面確認）。
+- hangup は×タップ後に `adb shell am force-stop jp.naver.line.android` を追加（LINE VoIP は telephony の `mCallState` に乗らず `keyevent 6` も効かないため）。
+
+### タイムアウト・終了検知（会話テスト時）
+
+- watchdog 2段階: `arm_external` 時点 120秒（ADB UI操作を吸収）→ `external_dial_done` 受信で 45秒に再設定し `dial_at` 再スタート（SCOノード待ち45秒を dial 完了後から計測）。
+- 無応答: external 時 `no_answer_after=150秒`（通常 90秒）。
+- SCO ノードが一度出た後に消えたら、external では `gate_released` 前でも通話終了扱い。応答前なら `failure_reason="external_ended_before_gate"`。
+- 未検証: LINE 音声が Bluetooth SCO に乗るか（Android の VoIP ルート次第）。乗らない場合は SCOノード未出現で watchdog timeout。実機確認待ち。
