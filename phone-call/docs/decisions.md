@@ -302,3 +302,28 @@
   (arm_external) を追加し、発信自体はVM側、bridgeはSCOノード出現に
   recorder/player を追随させるだけにした。承認必須・残存ノード時は拒否。
 - report.py の import wave 欠落を修正 (録音書き出し NameError)。
+
+## 16. LINE通話経路の安全ガードと切断対策 (2026-12-20)
+
+LINE発信経路の誤発信防止・放置通話防止・watchdog/終了検知の修正。§15 の切り分け (Live切断) と併用。出典は関数名のみ (実装は並列修正中のため行番号なし)。
+
+- 発信の安全ガード:
+  - `line_call.py` は `--approved` 必須 (無いと exit 2、発信しない)。`approved=True` ハードコード廃止。
+  - 友だち名 `LINE_FRIEND_NAME` (VM環境変数、または `--friend NAME`) 必須。未指定は発信前に exit 2。
+  - VM → Pi の SSH リモートコマンドに `LINE_FRIEND_NAME=<quote> python3 ~/musephone-call/line_dial_pi.py` の形で前置して渡す。
+  - `line_call.py` の SSH オプションは `session_connect` と同等 (`-i ~/.ssh/id_ed25519`, `UserKnownHostsFile`, `StrictHostKeyChecking=no`, `BatchMode=yes`, ConnectTimeout=25、ProxyCommand は `MUSEPHONE_SSH_PROXY` で挿入)。
+  - `line_dial_pi.py`: `LINE_FRIEND_NAME` 空なら adb を叩かず return 2。友だち一致は `text`/`desc` 両方。プロフィール画面に本人名が出ていることを確認してから「音声通話」を押す (不一致なら return 1)。「開始」タップ後、通話画面 (マイク/通話中/スピーカー/保留 のいずれか) を確認してから `LINE_VOICE_CALL_TAPPED` を出力 (出なければ return 1)。
+  - `line_call.sh`: `set -eu`、`LINE_FRIEND_NAME` 必須＋プロフィール名 verify、hangup は×タップ後に `adb shell am force-stop jp.naver.line.android` を追加。
+  - 方針: 座標固定より UI 検証優先 (テキスト/desc 一致＋本人名確認＋通話画面確認)。
+- hangup (放置通話対策):
+  - LINE VoIP は telephony の `mCallState` に乗らず `keyevent 6` も効かない。
+  - Pi `Bridge.hangup()` は external 時に `android.hangup_line()` = `adb shell am force-stop jp.naver.line.android` を使う。
+  - `Bridge.ensure_hangup()` は external では `call_state` を見ずに `dialed` なら必ず hangup を呼ぶ。
+- watchdog 2段階化:
+  - `arm_external` 時点の `ScoWatchdog.timeout_after` は 120秒 (ADB UI操作を吸収)。
+  - VM の external dial hook 成功後に `{"cmd": "external_dial_done"}` ctrl を送り、Pi はこれで watchdog を `timeout_after=45.0` に再設定し `dial_at` を再スタート (SCOノード待ち45秒を dial 完了後から計測)。timing mark `external_dial_done`。
+- external の終了検知と無応答:
+  - VM `Orchestrator` の `SilenceMonitor.no_answer_after` は external 時 150秒 (通常 90秒のまま)。
+  - SCO ノードが一度出た後に消えたら、external では `gate_released` 前でも通話終了扱い (`external_call_ended_nodes_gone`)。応答前なら `failure_reason="external_ended_before_gate"`。
+- 未検証のまま残る点: LINE 音声が Bluetooth SCO に乗るか (Android の VoIP ルート次第)。乗らない場合は SCOノード未出現で watchdog timeout になる。実機確認待ち。
+- 出典: `line_call.py` (`main`, `line_dial`)、`line_dial_pi.py` (`target_node`, `main`)、`line_call.sh` (`call`/`hangup`)、`android.py` (`hangup_line`, `ensure_hangup`)、`pi_bridge.py` (`Bridge.hangup`, `Bridge.ensure_hangup`, `arm_external`, `external_dial_done` 処理)、`test_call.py` (`SilenceMonitor`, `Orchestrator._external_dial`, `Orchestrator.on_ctrl`, `ScoWatchdog`)、`session_connect.py` (SSHオプション)。
