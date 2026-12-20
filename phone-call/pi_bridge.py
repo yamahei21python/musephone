@@ -14,11 +14,15 @@ TYPE_CTRL=10 (JSON)。発信は VM からの ctrl dial を受けたとき1回だ
 発信前precheckでは毎回BT完全切断→Xperia発再接続でACLを張り直す
 (BtResetter、2026-12-20 eSCO競合対策)。セッション中はbtmon HCIログと
 カーネルログを残し、失敗時に競合の痕跡を確認できるようにする。
+
+責務分割 (挙動不変リファクタ):
+- bt.py: BlueZ/Xperia ADB操作・BtResetter/ScoWatchdog・btmon記録
+- android.py: call_state と通話中音量制御 (音量キー計画)
+- precheck.py: 発信前precheck手順 (BT再接続・プロファイル寄せ・result)
+- pi_bridge.py: セッション配線役 (Link/Bridge/録音再生ループ/main)
 """
 import argparse
-from collections import namedtuple
 import hmac
-import json
 import os
 import queue
 import secrets
@@ -36,9 +40,24 @@ from wire import FrameChannel, TYPE_AUDIO
 from event_log import EventLog, sanitize
 from metrics import JitterEstimator, TimingTracker
 from observability import SystemSampler
+import bt
+import android as _android
+import precheck as _precheck
+from bt import (  # noqa: F401 (再エクスポート)
+    BluezNodes, bluez_nodes, card_profile, wpctl_set_profile,
+    bt_connected, connected_mac,
+    bt_disconnect, set_discoverable_pairable, recover_controller,
+    _node_center, parse_tap_target, xperia_tap_connect, go_home,
+    ScoWatchdog, BtResetter, audio_action, has_sco_nodes,
+    BTMON_KEYWORDS, filter_btmon_lines, prune_btmon_files, BtmonCapture,
+)
+from android import (  # noqa: F401 (再エクスポート)
+    VOLUME_UP_KEYEVENT, VOLUME_DOWN_KEYEVENT, SCO_VOLUME_TARGET_INDEX,
+    SCO_VOLUME_MAX_PRESSES, parse_stream_volumes, android_audio_volumes,
+    send_volume_keys, send_volume_down, volume_key_plan,
+    volume_control_should_run, call_state,
+)
 
-# bluez_nodes() の戻り値 (sink, source, seen, card_id)
-BluezNodes = namedtuple("BluezNodes", "sink source seen card_id")
 NUMBER_RE = re.compile(r"^0\d{9,10}$")  # 日本国内形式のみ
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOKEN_FILE = os.path.expanduser("~/.config/musephone/token")
@@ -61,6 +80,9 @@ def log(*a):
     LOG.write(msg + "\n")
     if ELOG is not None:
         ELOG.emit("log", {"msg": msg[9:]})
+
+
+bt.set_log(log)  # bt.py から呼び出し時に pi_bridge.log を使う
 
 
 class Link:
@@ -105,689 +127,16 @@ class Link:
         self.channel.recv_loop(on_audio, on_ctrl, on_close)
 
 
-def bluez_nodes():
-    """pw-dump から bluez の sink/source ノード名とcard idを返す。"""
-    try:
-        out = subprocess.run(["pw-dump"], capture_output=True, text=True,
-                             timeout=3).stdout
-        objs = json.loads(out)
-    except Exception as e:
-        log("pw-dump error", e)
-        return BluezNodes(None, None, [], None)
-    sink = source = None
-    card_id = None
-    seen = []
-    for o in objs:
-        p = (o.get("info") or {}).get("props") or {}
-        dev = p.get("device.name", "")
-        if dev.startswith("bluez_card."):
-            card_id = o.get("id")
-        name = p.get("node.name", "")
-        if not name.startswith("bluez_"):
-            continue
-        seen.append((name, p.get("media.class", ""),
-                     p.get("api.bluez5.profile", "")))
-        if name.startswith("bluez_output"):
-            sink = name
-        elif name.startswith("bluez_input"):
-            source = name
-    return BluezNodes(sink, source, seen, card_id)
+def run_precheck(bridge):
+    """発信前precheck の入口。go_home 後に precheck.run_precheck を実行。
 
-
-def card_profile():
-    """bluez card の選択中プロファイル名 (params.Profile) を返す。
-
-    idle時は bluez5.profile prop が "off" でも、選択プロファイルが
-    audio-gateway なら通話時SCOでノードが生成される想定
-    (2026-12-20 SCO深掘り)。間接指標としてprecheckで確認する。
+    deps として pi_bridge の globals() を渡す
+    (テストの mock.patch.object(pi_bridge, "call_state", ...) を有効に保つ)。
     """
-    try:
-        out = subprocess.run(["pw-dump"], capture_output=True, text=True,
-                             timeout=3).stdout
-        objs = json.loads(out)
-    except Exception as e:
-        log("pw-dump error (card_profile)", e)
-        return None, None
-    for o in objs:
-        info = o.get("info") or {}
-        p = info.get("props") or {}
-        if str(p.get("device.name", "")).startswith("bluez_card."):
-            prof = (info.get("params") or {}).get("Profile") or []
-            name = prof[0].get("name") if prof else None
-            return o.get("id"), name
-    return None, None
-
-
-def call_state():
-    try:
-        out = subprocess.run(["adb", "shell", "dumpsys", "telephony.registry"],
-                             capture_output=True, text=True, timeout=5).stdout
-    except Exception:
-        return None
-    states = [int(x) for x in re.findall(r"mCallState=(\d+)", out)]
-    return max(states) if states else None
-
-
-# --- 通話中音量制御 (反響対策、2026-12-20) ---
-# 本人フィードバック: 自分の声だけが反響して聞こえる (AI音声は反響なし)。
-# settings DB書き換えはAudioService実音量に効かず、cmd media_session
-# volumeもAppOps不具合で弾かれるため、通話中の音量キー (keyevent 25) が
-# 残る手段。job=10実測 (応答なし発信): 音量キー6回で
-# STREAM_BLUETOOTH_SCO bt_sco 15->9 (1回=1段)、VOICE_CALLは不変。
-# つまり通話中キーはSCOストリームを操作する。SCOはMin0/Max15。
-# 目標値は6にする (2026-12-20 job=11で見直し): 下限1まで下げたら
-# 相手音声RMSが最大151でゲート閾値450に届かず会話不成立 (反響は
-# 消えた)。音量15のjob=9では発話RMS数千 (p95約5800) で会話成立・
-# 反響あり。Androidの音量カーブを1段約2〜2.5dBと推定すると、
-# 15->6は約18〜22dB低下 (振幅約0.08〜0.13倍) で、発話RMSは
-# 数百程度まで落ちるが、ゲート閾値を180へ下げ+AGC最大10倍
-# (audio_input.py) と合わせれば第一声を拾える見込み。録音
-# (test-call4/job=9) を0.09倍にスケールした事前検証でも、呼出音では
-# 解放されず発話で解放された。目標5 (約0.06倍) では同検証で
-# 解放されなかったため6を採用。反響が残れば5、ゲート不発なら
-# 7へ段階調整する。
-# 回数はbeforeスナップショットの現在値から目標値までの差分で決め、
-# 現在値が目標未満 (job=11後の1等) なら音量キー上げ (keyevent 24)
-# で戻す。現在値不明時は、まず下げ15回で最小0へ頭打ちさせてから
-# 上げ目標値回で確定させる。
-# Pi側wpctl sink 0.5はjob=10でAndroid側への同期が確認できず、AI音声を
-# 相手へ小さくするだけなので外した (2026-12-20)。
-VOLUME_UP_KEYEVENT = 24
-VOLUME_DOWN_KEYEVENT = 25
-SCO_VOLUME_TARGET_INDEX = 6
-SCO_VOLUME_MAX_PRESSES = 15  # Max15->Min0 の全段数 (現在値不明時の上限)
-
-
-def parse_stream_volumes(text):
-    """dumpsys audio から対象ストリームの実音量を抽出する (純粋パーサ)。
-
-    戻り値: {stream: {"min": int, "max": int,
-                      "current": {device: index}, "devices": str}}
-    """
-    wanted = ("STREAM_VOICE_CALL", "STREAM_BLUETOOTH_SCO")
-    out = {}
-    current_stream = None
-    for line in (text or "").splitlines():
-        if line.startswith("- "):
-            # "- VOLUME GROUP ..." 等の見出しでもセクションを閉じる
-            # (閉じないと後続のMin/Max/Currentで上書きされる)
-            current_stream = None
-        m = re.match(r"- (STREAM_\w+)(?: \(aliased.*\))?:\s*$", line)
-        if m:
-            current_stream = m.group(1) if m.group(1) in wanted else None
-            if current_stream and current_stream not in out:
-                out[current_stream] = {"current": {}}
-            elif current_stream:
-                current_stream = None  # 2回目以降 (VOLUME GROUP等) は無視
-            continue
-        if current_stream is None:
-            continue
-        s = line.strip()
-        m = re.match(r"(Min|Max):\s*(\d+)", s)
-        if m:
-            out[current_stream][m.group(1).lower()] = int(m.group(2))
-            continue
-        if s.startswith("Current:"):
-            out[current_stream]["current"] = {
-                dev: int(idx) for _num, dev, idx in
-                re.findall(r"(\d+) \(([^)]+)\):\s*(\d+)", s)}
-            continue
-        if s.startswith("Devices:"):
-            out[current_stream]["devices"] = s[len("Devices:"):].strip()
-    return out
-
-
-def android_audio_volumes(run=subprocess.run):
-    """dumpsys audio の実音量スナップショット (失敗時は error)。"""
-    try:
-        r = run(["adb", "shell", "dumpsys", "audio"],
-                capture_output=True, text=True, timeout=15)
-        return parse_stream_volumes(r.stdout)
-    except Exception as e:
-        return {"error": f"{type(e).__name__}: {e}"}
-
-
-def send_volume_keys(plan, run=subprocess.run,
-                     sleep=time.sleep, interval_s=0.05):
-    """音量キー計画 [(keyevent, 回数), ...] を順に送る。rc のリスト。"""
-    rcs = []
-    total = sum(n for _k, n in plan)
-    sent = 0
-    for keyevent, presses in plan:
-        for _ in range(presses):
-            r = run(["adb", "shell", "input", "keyevent",
-                     str(keyevent)],
-                    capture_output=True, text=True, timeout=10)
-            rcs.append(r.returncode)
-            sent += 1
-            if sent < total:
-                sleep(interval_s)
-    return rcs
-
-
-def send_volume_down(presses=SCO_VOLUME_MAX_PRESSES, run=subprocess.run,
-                     sleep=time.sleep, interval_s=0.05):
-    """音量キー (VOLUME_DOWN) を presses 回送る。戻り値: rc のリスト。"""
-    return send_volume_keys([(VOLUME_DOWN_KEYEVENT, presses)],
-                            run=run, sleep=sleep, interval_s=interval_s)
-
-
-def volume_key_plan(before, target=SCO_VOLUME_TARGET_INDEX):
-    """beforeスナップショットから目標値targetへ合わせるキー計画。
-
-    STREAM_BLUETOOTH_SCO bt_sco現在値が読めれば差分だけ下げる/上げる
-    (現在値が目標未満なら VOLUME_UP で戻す)。読めなければ下げ15回で
-    最小0へ頭打ちさせてから上げtarget回で確定させる。
-    戻り値: [(keyevent, 回数), ...] (回数0の段は含めない)。
-    """
-    try:
-        sco = (before or {}).get("STREAM_BLUETOOTH_SCO") or {}
-        current = (sco.get("current") or {}).get("bt_sco")
-        if current is None:
-            raise ValueError("current unknown")
-        diff = int(current) - target
-    except Exception:
-        return [(VOLUME_DOWN_KEYEVENT, SCO_VOLUME_MAX_PRESSES),
-                (VOLUME_UP_KEYEVENT, target)]
-    if diff > 0:
-        return [(VOLUME_DOWN_KEYEVENT,
-                 min(SCO_VOLUME_MAX_PRESSES, diff))]
-    if diff < 0:
-        return [(VOLUME_UP_KEYEVENT,
-                 min(SCO_VOLUME_MAX_PRESSES, -diff))]
-    return []
-
-
-def volume_control_should_run(dialed, state, have_fresh_nodes, already_done):
-    """音量制御の発火判定 (純粋ロジック)。
-
-    通話中 (state==2=offhook) かつ発信後に現れたSCOノードで
-    recorder/player起動済みのときだけ1回。通話外で音量キーを送ると
-    MUSIC音量が下がるだけなので、条件を満たすまで送らない。
-    """
-    return bool(dialed and state == 2 and have_fresh_nodes
-                and not already_done)
-
-
-def bt_connected():
-    try:
-        out = subprocess.run(["bluetoothctl", "devices", "Connected"],
-                             capture_output=True, text=True, timeout=5).stdout
-    except Exception:
-        return False
-    return "Device " in out
-
-
-class ScoWatchdog:
-    """発信後SCOノード未出現の検出 (純粋ロジック、モックテスト可能)。
-
-    dial時刻から timeout_after 秒でノード無しなら 'timeout' を1回返す。
-    ノードが揃えば以後None。以前は5秒でプロファイル切替を試行していたが、
-    通話中のプロファイル切替はPipeWire native HFP backendのeSCO
-    二重セットアップ競合 (bluez#2987等) を踏む方向のため廃止した
-    (2026-12-20)。対策は発信前のBT完全再接続 (BtResetter) 側で行う。
-    """
-
-    def __init__(self, timeout_after=12.0):
-        self.timeout_after = timeout_after
-        self.dial_at = None
-        self.timed_out = False
-        self.satisfied = False
-
-    def start(self, now):
-        self.dial_at = now
-
-    def update(self, now, have_nodes):
-        if self.dial_at is None or self.satisfied or self.timed_out:
-            return None
-        if have_nodes:
-            self.satisfied = True
-            return None
-        if now - self.dial_at >= self.timeout_after:
-            self.timed_out = True
-            return "timeout"
-        return None
-
-
-def has_sco_nodes(sink, source):
-    return bool(sink or source)
-
-
-def audio_action(dialed, node, running_target):
-    """recorder/player の起動判定 (純粋ロジック)。
-
-    発信前は起動しない (残存ノードに張り付いて実SCOリンクが開かない
-    事故、2026-12-20 store-call-2)。発信後に現れたノードで起動し、
-    ノードが消えたら停止、別ノードに替わったら再起動する。
-    """
-    if not dialed or not node:
-        return "stop" if running_target else None
-    if running_target is None:
-        return "start"
-    if running_target != node:
-        return "restart"
-    return None
-
-
-def connected_mac():
-    try:
-        out = subprocess.run(["bluetoothctl", "devices", "Connected"],
-                             capture_output=True, text=True,
-                             timeout=5).stdout
-    except Exception:
-        return None
-    m = re.search(r"Device ([0-9A-Fa-f:]{17})", out)
-    return m.group(1) if m else None
-
-
-def bt_disconnect(mac):
-    try:
-        r = subprocess.run(["bluetoothctl", "disconnect", mac],
-                           capture_output=True, text=True, timeout=15)
-        log("bt_disconnect", mac, "rc", r.returncode)
-        return r.returncode == 0
-    except Exception as e:
-        log("bt_disconnect error", e)
-        return False
-
-
-def set_discoverable_pairable(on):
-    """Xperia発再接続のためPiを発見可能・ペアリング可能にする/戻す。"""
-    val = "on" if on else "off"
-    ok = True
-    for cmd in (["bluetoothctl", "discoverable", val],
-                ["bluetoothctl", "pairable", val]):
-        try:
-            r = subprocess.run(cmd, capture_output=True, text=True,
-                               timeout=10)
-            ok = ok and r.returncode == 0
-        except Exception as e:
-            log("set_discoverable_pairable error", cmd, e)
-            ok = False
-    return ok
-
-
-def _node_center(node):
-    b = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', node)
-    if not b:
-        return None
-    x1, y1, x2, y2 = (int(v) for v in b.groups())
-    return (x1 + x2) // 2, (y1 + y2) // 2
-
-
-def parse_tap_target(xml, name="RaspberryPi"):
-    """uiautomator dump XMLから接続タップ座標を返す。純粋関数。
-
-    一覧画面では対象デバイス名ノードの中心を返す (行右端の歯車
-    アイコンを避ける)。デバイス詳細画面 (entity_header_title) では
-    タイトルはタップ不可のため「接続」ボタンの中心を返す
-    (2026-12-20実測: 詳細画面に留まったままタイトルをタップし続け
-    BT再接続が2回失敗した。am start BLUETOOTH_SETTINGS では
-    バックスタックが戻らず詳細画面が残る)。
-    詳細画面が別デバイスのものなら誤接続防止のためNone。
-    見つからなければNone。
-    """
-    nodes = re.findall(r"<node [^>]*>", xml or "")
-    header = None
-    connect_btn = None
-    title_target = None
-    for node in nodes:
-        m = re.search(r'text="([^"]*)"', node)
-        text = m.group(1) if m else ""
-        rid = re.search(r'resource-id="([^"]*)"', node)
-        rid = rid.group(1) if rid else ""
-        if rid.endswith("entity_header_title"):
-            header = text
-        elif text == "接続" and rid.endswith("button2"):
-            connect_btn = _node_center(node)
-        elif text == name and title_target is None:
-            title_target = _node_center(node)
-    if header is not None:
-        if header != name:
-            return None
-        return connect_btn
-    return title_target
-
-
-def go_home(sleep=time.sleep):
-    """Xperiaをホーム画面へ戻す (本人恒常指示 2026-12-20)。
-
-    一連の動作 (precheck/BT再接続/発信/通話終了) はホーム画面から
-    開始してホーム画面で終わる。途中で設定画面等へ遷移しても、
-    次回開始時にホームから始まることを担保する。
-    """
-    try:
-        r = subprocess.run(["adb", "shell", "input", "keyevent", "3"],
-                           capture_output=True, text=True, timeout=10)
-        sleep(0.5)
-        log("go_home rc", r.returncode)
-        return r.returncode == 0
-    except Exception as e:
-        log("go_home error", e)
-        return False
-
-
-def xperia_tap_connect(name="RaspberryPi", attempts=3, sleep=time.sleep):
-    """XperiaのBluetooth設定画面でPi行をタップしXperia発で接続させる。
-
-    Pi発の bluetoothctl connect / ConnectProfile は実測で常時
-    タイムアウトする (2026-12-20: 42秒でle-connection-abort、
-    SDP record取得timeout)。Xperia発 (設定画面タップ) は成功した。
-    そのため再接続はADB UI操作で行う。
-    """
-    for attempt in range(attempts):
-        try:
-            subprocess.run(
-                ["adb", "shell", "am", "start", "-a",
-                 "android.settings.BLUETOOTH_SETTINGS"],
-                capture_output=True, text=True, timeout=15)
-            sleep(3)
-            subprocess.run(["adb", "shell", "uiautomator", "dump",
-                            "/sdcard/ui.xml"],
-                           capture_output=True, text=True, timeout=20)
-            xml = subprocess.run(["adb", "shell", "cat", "/sdcard/ui.xml"],
-                                 capture_output=True, text=True,
-                                 timeout=15).stdout
-        except Exception as e:
-            log("xperia_tap_connect adb error", e)
-            continue
-        target = parse_tap_target(xml, name)
-        if target is None:
-            log("xperia_tap_connect: target not found, attempt", attempt)
-            sleep(2)
-            continue
-        log("xperia_tap_connect: tap", target, "attempt", attempt)
-        try:
-            subprocess.run(["adb", "shell", "input", "tap",
-                            str(target[0]), str(target[1])],
-                           capture_output=True, text=True, timeout=15)
-            return True
-        except Exception as e:
-            log("xperia_tap_connect tap error", e)
-    return False
-
-
-def recover_controller(sleep=time.sleep):
-    """HCIコントローラ固着からの復旧 (serdev unbind/bind)。
-
-    2026-12-20実測: command tx timeout連発でhci0がDOWNしpower onも
-    失敗したが、hci_uart_bcmのunbind/bindでファームウェア再ロード
-    され復旧した。sudo (パスワードなし) が必要。
-    """
-    log("recover_controller: serdev unbind/bind")
-    try:
-        for action in ("unbind", "bind"):
-            with open(f"/tmp/.musephone-{action}", "w") as f:
-                f.write("serial0-0")
-            r = subprocess.run(
-                ["sudo", "-n", "tee",
-                 f"/sys/bus/serial/drivers/hci_uart_bcm/{action}"],
-                stdin=open(f"/tmp/.musephone-{action}"),
-                capture_output=True, text=True, timeout=20)
-            log("recover_controller", action, "rc", r.returncode)
-            sleep(3)
-        sleep(5)
-        r = subprocess.run(["bluetoothctl", "power", "on"],
-                           capture_output=True, text=True, timeout=20)
-        log("recover_controller power on rc", r.returncode)
-        return r.returncode == 0
-    except Exception as e:
-        log("recover_controller error", e)
-        return False
-
-
-class BtResetter:
-    """発信前のBT完全切断→Xperia発再接続 (注入可能・モックテスト可能)。
-
-    eSCO二重セットアップ競合 (bluez#2987等) ではACLを切るまで
-    回復せず、残存ノードが無くてもSCOが開かないことがある
-    (2026-12-20 store-call-3: クリーン状態から発信しても未出現。
-    成功した4回目は接続直後の初回通話)。そのため残存検出時だけでなく
-    毎回precheckでACLを張り直し「接続直後の初回通話」条件を作る。
-    プロファイル切替サイクルは競合を踏む方向のため使わない。
-    再接続はPi発が常時失敗するためXperia発タップで行う。
-    失敗したら ok=False で発信を中止させる (fail-safe)。
-    """
-
-    def __init__(self, get_mac, disconnect, set_discoverable, tap_connect,
-                 is_connected, get_nodes, get_profile, recover,
-                 sleep=time.sleep, clock=time.monotonic,
-                 connect_wait=30.0, card_wait=15.0, poll_interval=0.5):
-        self.get_mac = get_mac
-        self.disconnect = disconnect
-        self.set_discoverable = set_discoverable
-        self.tap_connect = tap_connect
-        self.is_connected = is_connected
-        self.get_nodes = get_nodes
-        self.get_profile = get_profile
-        self.recover = recover
-        self.sleep = sleep
-        self.clock = clock
-        self.connect_wait = connect_wait
-        self.card_wait = card_wait
-        self.poll_interval = poll_interval
-
-    def _wait_connected(self):
-        deadline = self.clock() + self.connect_wait
-        while self.clock() < deadline:
-            if self.is_connected():
-                return True
-            self.sleep(self.poll_interval)
-        return self.is_connected()
-
-    def _wait_card_clean(self):
-        """card出現+残存SCOノード無しを待つ。(sink,source,card_id,ok)"""
-        deadline = self.clock() + self.card_wait
-        sink = source = card_id = None
-        while True:
-            sink, source, _seen, card_id = self.get_nodes()
-            if card_id is not None and not has_sco_nodes(sink, source):
-                return sink, source, card_id, True
-            if self.clock() >= deadline:
-                return sink, source, card_id, False
-            self.sleep(self.poll_interval)
-
-    def _cycle(self):
-        """切断→発見可能化→Xperia発タップ→接続待ち。成功でTrue。"""
-        mac = self.get_mac()
-        if mac:
-            self.disconnect(mac)
-            self.sleep(2)
-        self.set_discoverable(True)
-        try:
-            if not self.tap_connect():
-                return False
-            return self._wait_connected()
-        finally:
-            self.set_discoverable(False)
-
-    def reset(self, card_id, sink, source):
-        t0 = self.clock()
-        result = {"residual_before": has_sco_nodes(sink, source),
-                  "action": "bt_reconnect", "ok": False,
-                  "recovered_controller": False,
-                  "sink": sink, "source": source, "card_id": card_id}
-        connected = self._cycle()
-        if not connected:
-            # コントローラ固着の可能性: serdev再ロードして1回だけ再試行
-            result["recovered_controller"] = True
-            if self.recover():
-                connected = self._cycle()
-        if connected:
-            sink, source, card_id, clean = self._wait_card_clean()
-            _cid, profile = self.get_profile()
-            result.update(ok=bool(clean), sink=sink, source=source,
-                          card_id=card_id, card_profile=profile)
-        result["duration_s"] = round(self.clock() - t0, 2)
-        return result
-
-
-# ---- btmon / カーネルログ記録 (eSCO競合の痕跡確認用) ----
-
-BTMON_KEYWORDS = ("SCO", "Synchronous", "unknown connection",
-                  "Disconnect", "Connection Complete", "Reject",
-                  "Error", "status", "HCI Command", "HCI Event")
-
-
-def filter_btmon_lines(lines, keywords=BTMON_KEYWORDS, cap=2000):
-    """btmonデコード出力から競合確認に要る行だけ残す (純粋関数)。"""
-    out = []
-    for line in lines:
-        if any(k in line for k in keywords):
-            out.append(line.rstrip("\n"))
-            if len(out) >= cap:
-                break
-    return out
-
-
-def prune_btmon_files(directory, keep=10):
-    """session-*-btmon.btsnoop を新しい順に keep 件残し古い組を消す。
-
-    対応する -btmon.txt / -kernel.log も一緒に消す。削除した
-    ファイル名リストを返す (純粋寄り、モックテスト可能)。
-    """
-    try:
-        names = [n for n in os.listdir(directory)
-                 if n.startswith("session-") and n.endswith("-btmon.btsnoop")]
-    except OSError:
-        return []
-    names.sort(key=lambda n: os.path.getmtime(os.path.join(directory, n)),
-               reverse=True)
-    deleted = []
-    for name in names[keep:]:
-        stem = name[:-len("-btmon.btsnoop")]
-        for suffix in ("-btmon.btsnoop", "-btmon.txt", "-kernel.log"):
-            path = os.path.join(directory, stem + suffix)
-            try:
-                os.remove(path)
-                deleted.append(stem + suffix)
-            except OSError:
-                pass
-    return deleted
-
-
-class BtmonCapture:
-    """セッション中のHCIログ (btmon -w) とカーネルログを残す。
-
-    btmonはroot権限が要る (一般ユーザーは bind channel 不可を実測)。
-    sudo -n (パスワードなし) で起動し、終了時に所有権を戻す。
-    btsnoopにはSCO音声パケットも含まれるため、保持は直近10セッション
-    に制限する (prune_btmon_files)。
-    """
-
-    def __init__(self, directory, suffix):
-        self.directory = directory
-        self.btsnoop_path = os.path.join(
-            directory, f"session-{suffix}-btmon.btsnoop")
-        self.txt_path = os.path.join(
-            directory, f"session-{suffix}-btmon.txt")
-        self.kernel_path = os.path.join(
-            directory, f"session-{suffix}-kernel.log")
-        self.proc = None
-        self.started_at = None
-        self.error = None
-
-    def start(self):
-        self.started_at = time.strftime("%Y-%m-%d %H:%M:%S")
-        try:
-            self.proc = subprocess.Popen(
-                ["sudo", "-n", "btmon", "-w", self.btsnoop_path],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            log("btmon capture started:", self.btsnoop_path)
-            return True
-        except Exception as e:
-            self.error = repr(e)
-            log("btmon capture start error", e)
-            return False
-
-    def stop(self):
-        stats = {"btsnoop": os.path.basename(self.btsnoop_path),
-                 "bytes": 0, "txt_lines": 0, "kernel_lines": 0,
-                 "error": self.error}
-        if self.proc is not None:
-            try:
-                self.proc.terminate()
-                self.proc.wait(timeout=10)
-            except Exception as e:
-                log("btmon capture stop error", e)
-                try:
-                    self.proc.kill()
-                except Exception:
-                    pass
-            self.proc = None
-        try:
-            subprocess.run(["sudo", "-n", "chown",
-                            f"{os.getuid()}:{os.getgid()}",
-                            self.btsnoop_path],
-                           capture_output=True, timeout=10)
-            stats["bytes"] = os.path.getsize(self.btsnoop_path)
-        except OSError:
-            pass
-        stats["txt_lines"] = self._decode_filtered()
-        stats["kernel_lines"] = self._kernel_log()
-        deleted = prune_btmon_files(self.directory, keep=10)
-        if deleted:
-            log("btmon prune deleted:", deleted)
-        log("btmon capture stopped:", stats)
-        return stats
-
-    def _decode_filtered(self):
-        if not os.path.exists(self.btsnoop_path):
-            return 0
-        try:
-            proc = subprocess.Popen(
-                ["sudo", "-n", "btmon", "-r", self.btsnoop_path],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                text=True)
-            lines = filter_btmon_lines(proc.stdout)
-            proc.terminate()
-            try:
-                proc.wait(timeout=10)
-            except Exception:
-                proc.kill()
-        except Exception as e:
-            log("btmon decode error", e)
-            return 0
-        try:
-            with open(self.txt_path, "w") as f:
-                f.write("\n".join(lines) + "\n")
-        except OSError as e:
-            log("btmon txt write error", e)
-            return 0
-        return len(lines)
-
-    def _kernel_log(self):
-        if not self.started_at:
-            return 0
-        try:
-            out = subprocess.run(
-                ["journalctl", "-k", "--since", self.started_at,
-                 "--no-pager"],
-                capture_output=True, text=True, timeout=20).stdout
-        except Exception as e:
-            log("kernel log error", e)
-            return 0
-        lines = [ln for ln in out.splitlines()
-                 if "Bluetooth" in ln or "hci" in ln.lower()][-500:]
-        try:
-            with open(self.kernel_path, "w") as f:
-                f.write("\n".join(lines) + "\n")
-        except OSError as e:
-            log("kernel log write error", e)
-            return 0
-        return len(lines)
-
-
-def wpctl_set_profile(card_id, profile):
-    try:
-        r = subprocess.run(["wpctl", "set-profile", str(card_id), profile],
-                           capture_output=True, text=True, timeout=10)
-        log("wpctl set-profile", card_id, profile, "rc", r.returncode,
-            r.stderr.strip()[:200])
-        return r.returncode == 0
-    except Exception as e:
-        log("wpctl set-profile error", e)
-        return False
+    # 一連の動作はホーム画面から開始する (本人恒常指示)
+    go_home()
+    bridge.elog.emit("go_home", {"when": "precheck_start"})
+    _precheck.run_precheck(bridge, globals())
 
 
 class Bridge:
@@ -913,58 +262,7 @@ class Bridge:
             return
         log("ctrl from VM:", obj)
         if cmd == "precheck":
-            # 一連の動作はホーム画面から開始する (本人恒常指示)
-            go_home()
-            self.elog.emit("go_home", {"when": "precheck_start"})
-            self.timing.mark("precheck_start", self.now())
-            sink, source, seen, card_id = bluez_nodes()
-            state = call_state()
-            # eSCO競合対策: 通話前は毎回BT完全切断→Xperia発再接続で
-            # ACLを張り直す (BtResetter)。残存ノードが無くてもSCOが
-            # 開かないことがあるため残存検出時に限らない
-            # (2026-12-20 store-call-3)。通話中 (state!=0) は切らない。
-            # リセット失敗時は発信中止 (fail-safe)。
-            reset = {"residual_before": has_sco_nodes(sink, source),
-                     "action": "none", "ok": state == 0}
-            if state == 0:
-                reset = BtResetter(
-                    connected_mac, bt_disconnect,
-                    set_discoverable_pairable, xperia_tap_connect,
-                    bt_connected, bluez_nodes, card_profile,
-                    recover_controller).reset(card_id, sink, source)
-                log("precheck bt_reset:", reset)
-                self.elog.emit("bt_reset", reset)
-                sink, source, seen, card_id = bluez_nodes()
-            # SCO対策: 発信前にプロファイルをaudio-gatewayへ寄せる
-            _, profile = card_profile()
-            if card_id is not None and profile != "audio-gateway":
-                log("precheck: profile", profile, "-> set audio-gateway")
-                self.nodes = BluezNodes(sink, source, seen, card_id)
-                self.try_profile_switch()
-                _, profile = card_profile()
-                sink, source, seen, card_id = bluez_nodes()
-            # 反響対策の音量制御は通話開始後 (offhook+SCO確定) に行う。
-            # settings値書き換えは実音量に効かないと実測で判明したため
-            # precheckでの最小化処理は廃止した (2026-12-20)。
-            result = {"event": "precheck_result",
-                      "volume_control": "in_call_keyevent_to_target6",
-                      "bt_connected": bt_connected(),
-                      "card_present": card_id is not None,
-                      "card_profile": profile,
-                      "call_state": state,
-                      "nodes": seen,
-                      "bt_reset": reset,
-                      "residual_nodes": has_sco_nodes(sink, source)}
-            result["ok"] = bool(result["bt_connected"]
-                                and result["card_present"]
-                                and result["card_profile"] == "audio-gateway"
-                                and result["call_state"] == 0
-                                and reset["ok"]
-                                and not result["residual_nodes"])
-            self.timing.mark("precheck_end", self.now())
-            log("precheck:", result)
-            self.elog.emit("precheck", result)
-            self.link.send_ctrl(result)
+            run_precheck(self)
         elif cmd == "dial" and not self.dialed:
             # 多層防御: VM側ガードに加えPi側でも番号形式と承認を確認
             # (2026-12-20監査)。不備なら発信せず dial_rejected を返す。
@@ -997,7 +295,7 @@ class Bridge:
                 r.stderr.strip()[:200])
             self.timing.mark("dial_sent", self.now())
             self.elog.emit("dial_sent", {"rc": r.returncode, "number_last4": number[-4:]})
-            self._android_snapshot_async("dial")
+            _android.android_snapshot_async(self, "dial")
             self.link.send_ctrl({"event": "dial_sent", "rc": r.returncode})
         elif cmd == "hangup":
             self.timing.mark("hangup_received", self.now())
@@ -1012,33 +310,14 @@ class Bridge:
 
     def ensure_hangup(self):
         """発信済みで通話が残っていれば必ず切断する (放置通話防止)。"""
-        if not self.dialed:
-            return
-        state = call_state()
-        if state != 0:
-            log("ensure_hangup: call_state=", state)
-            self.hangup()
+        _android.ensure_hangup(self.dialed, call_state, self.hangup, log=log)
 
     def hangup(self):
-        try:
-            subprocess.run(["adb", "shell", "input", "keyevent", "6"],
-                           capture_output=True, timeout=10)
-            log("hangup sent")
-        except Exception as e:
-            log("hangup error", e)
+        _android.hangup(log=log)
 
     def try_profile_switch(self):
-        """precheck(idle時)のみ: 選択プロファイルをaudio-gatewayへ寄せる。
-
-        通話中は呼ばない (eSCO競合を踏むため、2026-12-20)。
-        """
-        card_id = self.nodes.card_id
-        if card_id is None:
-            log("profile switch: no bluez card")
-            return
-        for profile in ("audio-gateway", "headset-audio-gateway"):
-            if wpctl_set_profile(card_id, profile):
-                return
+        """実体は bt.try_profile_switch (precheck用)。"""
+        bt.try_profile_switch(self.nodes)
 
     # ---- audio processes ----
     def start_recorder(self, source):
@@ -1229,17 +508,6 @@ class Bridge:
                 pass
         threading.Thread(target=_go, daemon=True).start()
 
-    def _android_snapshot_async(self, when):
-        if not self.capture_btmon:
-            return  # 本番経路のみ (テスト/デバッグではadbを叩かない)
-        def _go():
-            try:
-                snap = self.sampler.android_snapshot(when)
-                self.elog.emit("android_snapshot", snap)
-            except Exception as e:
-                self._err("android_snapshot_error", e)
-        threading.Thread(target=_go, daemon=True).start()
-
     # ---- parallel pollers (pw-dump/adbを直列で待たない) ----
     def _node_poller(self):
         while not self._poll_stop.is_set():
@@ -1295,7 +563,7 @@ class Bridge:
                 if state != last_state and state is not None:
                     if state == 2:
                         self.timing.mark("offhook", self.now())
-                        self._android_snapshot_async("offhook")
+                        _android.android_snapshot_async(self, "offhook")
                     elif state == 0 and last_state == 2:
                         self.timing.mark("call_idle", self.now())
                     log("call_state:", state)
