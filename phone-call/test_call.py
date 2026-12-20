@@ -25,7 +25,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gemini_live import (LiveConnectionClosed, RealLiveClient,
                          connect_with_retry, mask_handle,
                          parse_server_message, resample_24k_to_16k)
-from relay import OpusCodec, pack_frame, unpack_frame, LEN, FRAME_SAMPLES
+from relay import OpusCodec, FRAME_SAMPLES
+from wire import BATCH_FRAMES, TYPE_AUDIO, TYPE_CTRL, FrameChannel
 from link_direct import connect_direct, PI_HOST
 from event_log import EventLog, sanitize
 from audio_input import InputProcessor, dither_frame
@@ -36,8 +37,6 @@ from metrics import (JitterEstimator, SecondSeries, StateTransitions,
                      TimingTracker, TurnTracker, append_index,
                      clock_offset, render_summary_markdown)
 
-TYPE_AUDIO = 1
-TYPE_CTRL = 10
 HERE = os.path.dirname(os.path.abspath(__file__))
 NUMBER = "09012345678"
 MAX_SECONDS = 300
@@ -235,8 +234,7 @@ class Orchestrator:
         self.precheck = None
         self.enc = OpusCodec(bitrate=16000)
         self.dec = OpusCodec(bitrate=16000)
-        self.send_lock = threading.Lock()
-        self.seq = 0
+        self.channel = FrameChannel(None, t0=self.t0)
         self.conn = None
         self.live = None
         self.dial_requested = False
@@ -302,16 +300,39 @@ class Orchestrator:
                               "user_frames": self.user_frames,
                               "ai_frames": self.ai_frames})
 
+    @property
+    def seq(self):
+        return self.channel.seq
+
+    @seq.setter
+    def seq(self, value):
+        self.channel.seq = value
+
+    @property
+    def send_lock(self):
+        return self.channel.send_lock
+
+    @property
+    def bridge_bytes_sent(self):
+        return self.channel.sent_bytes
+
+    @bridge_bytes_sent.setter
+    def bridge_bytes_sent(self, value):
+        self.channel.sent_bytes = value
+
+    @property
+    def bridge_bytes_recv(self):
+        return self.channel.recv_bytes
+
+    @bridge_bytes_recv.setter
+    def bridge_bytes_recv(self, value):
+        self.channel.recv_bytes = value
+
     def send(self, ftype, payload):
-        ts = int(self.now() * 1000)
-        frame = pack_frame(self.seq, ts, payload, ftype)
-        with self.send_lock:
-            self.conn.sendall(LEN.pack(len(frame)) + frame)
-            self.bridge_bytes_sent += LEN.size + len(frame)
-            self.seq += 1
+        self.channel.send(ftype, payload)
 
     def send_ctrl(self, obj):
-        self.send(TYPE_CTRL, json.dumps(obj).encode())
+        self.channel.send_ctrl(obj)
 
     def send_hangup(self):
         self.timing.mark("hangup_sent", self.now())
@@ -326,114 +347,86 @@ class Orchestrator:
 
     def send_batch(self, payloads):
         self.ai_send_stats.note_batch(self.now())
-        blob = b""
-        for payload in payloads:
-            ts = int(self.now() * 1000)
-            frame = pack_frame(self.seq, ts, payload, TYPE_AUDIO)
-            blob += LEN.pack(len(frame)) + frame
-            self.seq += 1
-        with self.send_lock:
-            self.conn.sendall(blob)
-            self.bridge_bytes_sent += len(blob)
+        self.channel.send_batch(TYPE_AUDIO, payloads)
 
     # ---- Pi -> VM ----
     def pi_recv_loop(self):
-        buf = b""
-        while True:
-            while len(buf) < LEN.size:
-                chunk = self.conn.recv(65536)
-                if not chunk:
-                    self.log("pi_link_closed")
-                    self.call_ended.set()
-                    return
-                buf += chunk
-            (flen,) = LEN.unpack(buf[:LEN.size])
-            while len(buf) < LEN.size + flen:
-                chunk = self.conn.recv(65536)
-                if not chunk:
-                    self.log("pi_link_closed")
-                    self.call_ended.set()
-                    return
-                buf += chunk
-            data, buf = buf[LEN.size:LEN.size + flen], buf[LEN.size + flen:]
-            self.bridge_bytes_recv += LEN.size + flen
-            try:
-                ftype, seq, ts, payload = unpack_frame(data)
-            except ValueError:
+        def on_close():
+            self.log("pi_link_closed")
+            self.call_ended.set()
+        self.channel.recv_loop(self._on_pi_audio, self.on_ctrl, on_close)
+
+    def _on_pi_audio(self, payload):
+        pcm = self.dec.decode(payload)
+        self.user_frames += 1
+        t_now = self.now()
+        # フレーム到着統計: 間隔・ジッタ・欠落・バッチ到着
+        if self._last_user_batch_t is None or \
+                t_now - self._last_user_batch_t > 0.010:
+            self.user_arrival.note_batch(t_now)
+        self._last_user_batch_t = t_now
+        self.user_arrival.note_frame(t_now, seq=self.channel.last_seq)
+        n = len(pcm) // 2
+        rms = 0.0
+        if n:
+            s = struct.unpack(f"<{n}h", pcm[:n * 2])
+            rms = math.sqrt(sum(x * x for x in s) / n)
+            self.user_rms_peak = max(self.user_rms_peak, rms)
+            self.sco_silence.note_frame(rms)
+        self.rms_gain_series.add(
+            t_now, rms=rms,
+            gain=round(self.input_proc.normalizer.gain, 3))
+        if self.gate_released:
+            self.turn_tracker.note_user_frame(t_now, rms)
+        if self.user_frames % 50 == 0:  # 1秒ごと
+            self.elog.emit("audio_stats", {
+                "user_frames": self.user_frames,
+                "ai_frames": self.ai_frames,
+                "user_rms_peak": round(self.user_rms_peak),
+                "gate_released": self.gate_released,
+                "input": self.input_proc.stats(),
+                "arrival": self.user_arrival.summary(),
+                "echo_muted": self.echo_mute_state.state,
+                "live_events": dict(self.live_event_counts)})
+            self.user_rms_peak = 0.0
+        self.user_pcm += pcm
+        # 呼出音カット+ゲイン正規化を通してからLiveへ。
+        # ゲート解放前は無音が返り、解放時に第一声がまとめて返る。
+        processed = self.input_proc.process(pcm)
+        if self.input_proc.gate_released and not self.gate_released:
+            self.answered_speech_at = self.now()
+            self.release_gate("speech_energy")
+        muted = self.echo_mute.should_mute(self.now())
+        if self.echo_mute_state.note(self.now(), muted):
+            self.elog.emit("echo_mute_transition",
+                           {"on": muted,
+                            "muted_frames_total":
+                                self.echo_mute.muted_frames})
+        if self.gate_released and not muted:
+            self._note_user_energy(pcm)
+        for out_pcm in processed:
+            if muted:
+                # デジタル無音の連続送信はLive切断要因のため
+                # 微小ディザに置換 (2026-12-20実測)
+                out_pcm = dither_frame(len(out_pcm) // 2)
+            if self.live is None:
+                # Live再接続中: 相手音声を上限付きで保持し、
+                # 再接続後にまとめて送る (第一声・回答を落とさない)
+                if self.live_reconnecting and \
+                        len(self._live_audio_buffer) < 750:
+                    self._live_audio_buffer.append(out_pcm)
                 continue
-            if ftype == TYPE_AUDIO:
-                pcm = self.dec.decode(payload)
-                self.user_frames += 1
-                t_now = self.now()
-                # フレーム到着統計: 間隔・ジッタ・欠落・バッチ到着
-                if self._last_user_batch_t is None or \
-                        t_now - self._last_user_batch_t > 0.010:
-                    self.user_arrival.note_batch(t_now)
-                self._last_user_batch_t = t_now
-                self.user_arrival.note_frame(t_now, seq=seq)
-                n = len(pcm) // 2
-                rms = 0.0
-                if n:
-                    s = struct.unpack(f"<{n}h", pcm[:n * 2])
-                    rms = math.sqrt(sum(x * x for x in s) / n)
-                    self.user_rms_peak = max(self.user_rms_peak, rms)
-                    self.sco_silence.note_frame(rms)
-                self.rms_gain_series.add(
-                    t_now, rms=rms,
-                    gain=round(self.input_proc.normalizer.gain, 3))
-                if self.gate_released:
-                    self.turn_tracker.note_user_frame(t_now, rms)
-                if self.user_frames % 50 == 0:  # 1秒ごと
-                    self.elog.emit("audio_stats", {
-                        "user_frames": self.user_frames,
-                        "ai_frames": self.ai_frames,
-                        "user_rms_peak": round(self.user_rms_peak),
-                        "gate_released": self.gate_released,
-                        "input": self.input_proc.stats(),
-                        "arrival": self.user_arrival.summary(),
-                        "echo_muted": self.echo_mute_state.state,
-                        "live_events": dict(self.live_event_counts)})
-                    self.user_rms_peak = 0.0
-                self.user_pcm += pcm
-                # 呼出音カット+ゲイン正規化を通してからLiveへ。
-                # ゲート解放前は無音が返り、解放時に第一声がまとめて返る。
-                processed = self.input_proc.process(pcm)
-                if self.input_proc.gate_released and not self.gate_released:
-                    self.answered_speech_at = self.now()
-                    self.release_gate("speech_energy")
-                muted = self.echo_mute.should_mute(self.now())
-                if self.echo_mute_state.note(self.now(), muted):
-                    self.elog.emit("echo_mute_transition",
-                                   {"on": muted,
-                                    "muted_frames_total":
-                                        self.echo_mute.muted_frames})
-                if self.gate_released and not muted:
-                    self._note_user_energy(pcm)
-                for out_pcm in processed:
-                    if muted:
-                        # デジタル無音の連続送信はLive切断要因のため
-                        # 微小ディザに置換 (2026-12-20実測)
-                        out_pcm = dither_frame(len(out_pcm) // 2)
-                    if self.live is None:
-                        # Live再接続中: 相手音声を上限付きで保持し、
-                        # 再接続後にまとめて送る (第一声・回答を落とさない)
-                        if self.live_reconnecting and \
-                                len(self._live_audio_buffer) < 750:
-                            self._live_audio_buffer.append(out_pcm)
-                        continue
-                    try:
-                        self.live.send_audio(out_pcm)
-                    except Exception as e:
-                        if not self._live_send_error_logged:
-                            self._live_send_error_logged = True
-                            self.log("live_send_error", e)
-                        if self.dial_requested:
-                            self._on_live_disconnect(
-                                f"send_error: {e}",
-                                getattr(self.live, "close_info", None))
-                        break
-            elif ftype == TYPE_CTRL:
-                self.on_ctrl(json.loads(payload.decode()))
+            try:
+                self.live.send_audio(out_pcm)
+            except Exception as e:
+                if not self._live_send_error_logged:
+                    self._live_send_error_logged = True
+                    self.log("live_send_error", e)
+                if self.dial_requested:
+                    self._on_live_disconnect(
+                        f"send_error: {e}",
+                        getattr(self.live, "close_info", None))
+                break
 
     def release_gate(self, why):
         if not self.gate_released:
@@ -656,7 +649,7 @@ class Orchestrator:
             self.ai_send_stats.note_frame(self.now())
             self.ai_frames += 1
             self.ai_batch.append(self.enc.encode(frame))
-            if len(self.ai_batch) >= 5:
+            if len(self.ai_batch) >= BATCH_FRAMES:
                 try:
                     self.send_batch(self.ai_batch)
                 except Exception as e:
@@ -887,6 +880,7 @@ class Orchestrator:
             self.timing.mark("bridge_connected", self.now())
             self.log("bridge_connected_ssh")
             token = None
+        self.channel.sock = self.conn
         threading.Thread(target=self.pi_recv_loop, daemon=True).start()
         if token:
             self.send_ctrl({"cmd": "auth", "token": token})

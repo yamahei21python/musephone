@@ -36,13 +36,12 @@ import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from relay import OpusCodec, pack_frame, unpack_frame, LEN, FRAME_SAMPLES
+from relay import OpusCodec, FRAME_SAMPLES
+from wire import FrameChannel, TYPE_AUDIO, TYPE_CTRL
 from event_log import EventLog, sanitize
 from metrics import JitterEstimator, TimingTracker
 from observability import SystemSampler
 
-TYPE_AUDIO = 1
-TYPE_CTRL = 10
 NUMBER_RE = re.compile(r"^0\d{9,10}$")  # 日本国内形式のみ
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOKEN_FILE = os.path.expanduser("~/.config/musephone/token")
@@ -68,61 +67,45 @@ def log(*a):
 
 
 class Link:
+    """Pi⇔VM リンク。送受信は wire.FrameChannel に委譲する。"""
+
     def __init__(self, host="127.0.0.1", port=19001, sock=None):
         self.sock = sock or socket.create_connection((host, port), timeout=15)
         self.sock.settimeout(None)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        self.seq = 0
-        self.t0 = time.monotonic()
-        self.send_lock = threading.Lock()
+        self.channel = FrameChannel(self.sock)
+
+    @property
+    def seq(self):
+        return self.channel.seq
+
+    @seq.setter
+    def seq(self, value):
+        self.channel.seq = value
+
+    @property
+    def t0(self):
+        return self.channel.t0
+
+    @t0.setter
+    def t0(self, value):
+        self.channel.t0 = value
+
+    @property
+    def send_lock(self):
+        return self.channel.send_lock
 
     def send(self, ftype, payload):
-        ts = int((time.monotonic() - self.t0) * 1000)
-        frame = pack_frame(self.seq, ts, payload, ftype)
-        with self.send_lock:
-            self.sock.sendall(LEN.pack(len(frame)) + frame)
-            self.seq += 1
+        self.channel.send(ftype, payload)
 
     def send_ctrl(self, obj):
-        self.send(TYPE_CTRL, json.dumps(obj).encode())
+        self.channel.send_ctrl(obj)
 
     def send_batch(self, ftype, payloads):
-        blob = b""
-        for payload in payloads:
-            ts = int((time.monotonic() - self.t0) * 1000)
-            frame = pack_frame(self.seq, ts, payload, ftype)
-            blob += LEN.pack(len(frame)) + frame
-            self.seq += 1
-        with self.send_lock:
-            self.sock.sendall(blob)
+        self.channel.send_batch(ftype, payloads)
 
     def recv_loop(self, on_audio, on_ctrl, on_close=None):
-        buf = b""
-        while True:
-            while len(buf) < LEN.size:
-                chunk = self.sock.recv(65536)
-                if not chunk:
-                    if on_close:
-                        on_close()
-                    return
-                buf += chunk
-            (flen,) = LEN.unpack(buf[:LEN.size])
-            while len(buf) < LEN.size + flen:
-                chunk = self.sock.recv(65536)
-                if not chunk:
-                    if on_close:
-                        on_close()
-                    return
-                buf += chunk
-            data, buf = buf[LEN.size:LEN.size + flen], buf[LEN.size + flen:]
-            try:
-                ftype, seq, ts, payload = unpack_frame(data)
-            except ValueError:
-                continue
-            if ftype == TYPE_AUDIO:
-                on_audio(payload)
-            elif ftype == TYPE_CTRL:
-                on_ctrl(json.loads(payload.decode()))
+        self.channel.recv_loop(on_audio, on_ctrl, on_close)
 
 
 def bluez_nodes():
