@@ -5,18 +5,18 @@ Pi の pi_bridge.py と単一TCP接続し (Tailscale直結・SSH層なし)、
 Gemini Live セッションと音声を双方向中継する。
 発信は --dial --approved 両方指定時のみ1回 (call.pyと対称の承認ガード、
 2026-12-20監査)。無指定は接続確認のみで発信しない。
+
+責務分割の現状: 出力系 (summary/録音/エコー相関) は report.py、
+接続前段 (ssh token取得+direct接続) は session_connect.py へ分離済み。
+未分割 (実通話確認が必要なため保留): 音声入力ゲート・EchoMute・
+Live再接続・ナレーション判定・無音監視。
 """
 import argparse
-import json
-import math
 import os
 import socket
-import struct
-import subprocess
 import sys
 import threading
 import time
-import wave
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gemini_live import (RealLiveClient,
@@ -24,7 +24,6 @@ from gemini_live import (RealLiveClient,
                          parse_server_message, resample_24k_to_16k)
 from relay import OpusCodec, FRAME_SAMPLES
 from wire import BATCH_FRAMES, TYPE_AUDIO, FrameChannel
-from link_direct import connect_direct, PI_HOST
 from event_log import EventLog, sanitize
 from audio_input import InputProcessor, dither_frame
 from dsp import frame_rms
@@ -32,8 +31,9 @@ from conversation_control import (ConversationStageTracker,
                                   FALLBACK_INSTRUCTION,
                                   GreetingFallbackMonitor, NarrationFilter)
 from metrics import (JitterEstimator, SecondSeries, StateTransitions,
-                     TimingTracker, TurnTracker, append_index,
-                     clock_offset, render_summary_markdown)
+                     TimingTracker, TurnTracker, clock_offset)
+from session_connect import connect_to_pi
+import report
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 NUMBER = "09012345678"
@@ -182,11 +182,7 @@ class ScoSilenceMonitor:
 
 
 def write_wav(path, pcm16k):
-    with wave.open(path, "wb") as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(16000)
-        w.writeframes(pcm16k)
+    return report.write_wav(path, pcm16k)
 
 
 class Orchestrator:
@@ -815,33 +811,13 @@ class Orchestrator:
     def _run(self):
         # bridgeはPi上のsystemd user service常駐 (SSHセッション独立)。
         # tokenだけSSHで取得し (ログに出さない)、音声は直結TCP。
-        r = subprocess.run(
-            ["ssh", "-o", "ConnectTimeout=20",
-             "-i", os.path.expanduser("~/.ssh/id_ed25519"),
-             # sshはpasswd側ホームのknown_hostsを見るため明示
-             # (実行ユーザとHOMEがずれるとホストキー照合に失敗する)
-             "-o", "UserKnownHostsFile="
-             + os.path.expanduser("~/.ssh/known_hosts"),
-             f"{os.environ.get('MUSEPHONE_PI_USER', 'pi-user')}@{PI_HOST}",
-             "cat ~/.config/musephone/token"],
-            capture_output=True, text=True, timeout=60)
-        token = r.stdout.strip()
-        self.timing.mark("cred_fetched", self.now())
-        if r.returncode != 0 or not token:
-            self.log("token_fetch_failed", r.returncode)
+        conn, token, err = connect_to_pi(
+            log=self.log,
+            mark=lambda name: self.timing.mark(name, self.now()))
+        if err is not None:
+            self.log(*err)
             return 1
-        self.log("waiting_bridge_direct")
-        last_err = None
-        for _ in range(15):
-            try:
-                self.conn = connect_direct(PI_HOST, 19001, timeout=15)
-                break
-            except Exception as e:
-                last_err = e
-                time.sleep(2)
-        else:
-            self.log("direct_connect_failed", last_err)
-            return 1
+        self.conn = conn
         self.timing.mark("bridge_connected", self.now())
         self.log("bridge_connected_direct")
         self.channel.sock = self.conn
@@ -990,147 +966,16 @@ class Orchestrator:
                           for t, who, text in self.transcripts)
 
     def build_summary(self):
-        self.timing.mark("session_end", self.now(), overwrite=True)
-        return sanitize({
-            "session": self.elog.session,
-            "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-            "kind": "dial" if self.dial else "dry_run",
-            "save_prefix": self.save_prefix,
-            "dial": self.dial,
-            "number_last4": self.number[-4:] if self.number else None,
-            "conversation_established": self.conversation_established(),
-            "failure_reason": self.failure_reason,
-            "timing": self.timing.summary(),
-            "bt_reset": self.bt_reset_info,
-            "clock_sync": self.clock_sync,
-            "turns": self.turn_tracker.summary(),
-            "user_frame_arrival": self.user_arrival.summary(),
-            "ai_frame_send": self.ai_send_stats.summary(),
-            "rms_gain_series_1s": self.rms_gain_series.summary(),
-            "echo_mute": self.echo_mute_state.summary(now=self.now()),
-            "echo_muted_frames": self.echo_mute.muted_frames,
-            "gate_discarded_bytes": self.gate_discarded,
-            "narration_filter": self.narration_filter.stats(),
-            "fallback_greeting_fires": self.greeting_fallback.fires,
-            "input": self.input_proc.stats(),
-            "live_events": dict(self.live_event_counts),
-            "live_usage": self.live_usage,
-            "live_reconnects": self.live_reconnects,
-            "live_disconnects": self.live_disconnects,
-            "conversation_stage": self.stage_tracker.summary(),
-            "purpose_completed": self.purpose_completed(),
-            "bridge_bytes_sent": self.bridge_bytes_sent,
-            "bridge_bytes_recv": self.bridge_bytes_recv,
-            "echo_correlation": self._echo_correlation(),
-            "pi_metrics": self.pi_metrics,
-            "errors": self.errors,
-            "user_frames": self.user_frames,
-            "ai_frames": self.ai_frames,
-        })
+        return report.build_summary(self)
 
     def write_summary(self):
-        """計測サマリ (JSON+Markdown表) と比較用インデックスを書く。
-
-        dry-run・早期失敗でも必ず残す (run()のfinallyから呼ぶ)。
-        """
-        if self._summary_written:
-            return
-        self._summary_written = True
-        try:
-            summary = self.build_summary()
-            stamp = self.elog.session
-            for name in (f"{self.save_prefix}-summary-{stamp}",
-                         f"{self.save_prefix}-summary"):
-                with open(os.path.join(HERE, f"{name}.json"), "w") as f:
-                    json.dump(summary, f, ensure_ascii=False, indent=1)
-                with open(os.path.join(HERE, f"{name}.md"), "w") as f:
-                    f.write(render_summary_markdown(summary))
-            append_index(os.path.join(HERE, "sessions-index.jsonl"),
-                         summary)
-            self.elog.emit("summary_written", {
-                "durations_s": summary["timing"]["durations_s"]})
-            print(f"[summary] {self.save_prefix}-summary-{stamp}.md / "
-                  f"sessions-index.jsonl", flush=True)
-        except Exception as e:
-            print(f"[summary] write failed: {e}", flush=True)
-        finally:
-            self.elog.close()
+        return report.write_summary(self)
 
     def _echo_correlation(self):
-        """相手録音にAI音声の戻りが混入していないかの相関 (要約用)。
-
-        AI初回音声以降の相手音声とAI音声を、遅延-0.5〜2.0秒で
-        相関を取り最大値を返す。job=6実測は最大0.06で混入なし。
-        """
-        if self.first_ai_at is None or not self.ai_pcm or \
-                not self.user_pcm:
-            return None
-        try:
-            def ds(pcm):
-                n = len(pcm) // 2
-                s = struct.unpack(f"<{n}h", pcm[:n * 2])
-                return [sum(s[i:i + 4]) / 4
-                        for i in range(0, len(s) - 3, 4)]
-            user, ai = ds(bytes(self.user_pcm)), ds(bytes(self.ai_pcm))
-            # 相手録音の開始はrecorder_started相当。first_ai_atとの
-            # 差を概算オフセットとし、前後を走査する。
-            rec_t = self.timing.marks.get("recorder_started", 0.0)
-            base = int((self.first_ai_at - rec_t) * 4000)
-            ai_energy = math.sqrt(sum(y * y for y in ai)) or 1.0
-            best, best_lag = 0.0, None
-            for lag_ms in range(-500, 2001, 50):
-                start = base + int(lag_ms / 1000 * 4000)
-                seg = user[start:start + len(ai)]
-                if len(seg) < len(ai) // 2:
-                    continue
-                den = math.sqrt(sum(x * x for x in seg)) * ai_energy
-                if not den:
-                    continue
-                corr = sum(x * y for x, y in zip(seg, ai)) / den
-                if corr > best:
-                    best, best_lag = corr, lag_ms
-            return {"max_corr": round(best, 3), "lag_ms": best_lag}
-        except Exception:
-            return None
+        return report.echo_correlation(self)
 
     def save(self):
-        self.timing.mark("save_start", self.now())
-        write_wav(os.path.join(HERE, f"{self.save_prefix}-user.wav"),
-                  bytes(self.user_pcm))
-        write_wav(os.path.join(HERE, f"{self.save_prefix}-ai.wav"),
-                  bytes(self.ai_pcm))
-        lines = [f"# {self.title}", "",
-                 f"- 宛先: 末尾{self.number[-4:]}",
-                 f"- offhook: {self.offhook_at}",
-                 f"- 相手発話検出: {self.answered_speech_at}",
-                 f"- AI初回音声: {self.first_ai_at}",
-                 f"- ゲート破棄: {self.gate_discarded} bytes",
-                 f"- ゲート解放: {self.gate_released}",
-                 f"- 会話成立: {self.conversation_established()}",
-                 f"- 失敗理由: {self.failure_reason}",
-                 f"- 相手音声: {len(self.user_pcm) / 32000:.1f}秒 / "
-                 f"AI音声: {len(self.ai_pcm) / 32000:.1f}秒", "",
-                 "## 文字起こし"]
-        for t, who, text in self.transcripts:
-            lines.append(f"- [{t:7.2f}s] {who}: {text}")
-        lines += ["", "## イベント"]
-        for t, kind, detail in self.events:
-            lines.append(f"- [{t:7.2f}s] {kind} {detail}")
-        with open(os.path.join(HERE, f"{self.save_prefix}-transcript.md"),
-                  "w") as f:
-            f.write("\n".join(lines) + "\n")
-        self.timing.mark("save_end", self.now())
-        self.log("saved", f"{self.save_prefix}-user.wav / "
-                           f"{self.save_prefix}-ai.wav / "
-                           f"{self.save_prefix}-transcript.md")
-        self.elog.emit("session_end", {
-            "user_frames": self.user_frames, "ai_frames": self.ai_frames,
-            "offhook_at": self.offhook_at,
-            "first_ai_at": self.first_ai_at,
-            "gate_discarded": self.gate_discarded,
-            "durations_s": self.timing.durations()})
-        # elogはwrite_summary (run finally) の後で閉じるためここでは閉じない
-
+        return report.save(self)
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
