@@ -16,7 +16,7 @@ Tailscale tailnet, plus a phone-style voice conversation system on top of it
 
 ## 構成
 
-3つのサブシステムは独立して動くが、phone-call は dedicated-phone の上に乗り、voice-conversation は別系統。
+4つのサブシステムは独立して動くが、phone-call は dedicated-phone の上に乗り、voice-conversation と xperia-muse は別系統。
 
 ```
 ┌─ dedicated-phone/ ───────────────────────────────────────────┐
@@ -36,6 +36,12 @@ Tailscale tailnet, plus a phone-style voice conversation system on top of it
 │    ├ Pi: pi_bridge.py 常駐（SCO録音/再生、発信、BT再接続）      │
 │    └ VM: test_call.py / store_call.py / gemini_live.py         │
 │         （Opus中継・Gemini Live・会話制御・ジョブ管理）         │
+└──────────────────────────────────────────────────────────────┘
+
+┌─ xperia-muse/ ───────────────────────────────────────────────┐
+│  [VM] xperia_muse_input.py ──SSH──► [Pi] ──USB ADB──► Xperia │
+│    ├ SENDインテントでClaudeアプリへ日本語入力・送信            │
+│    └ Muse Watch常駐アプリ（画面状態＋会話通知）で返信完了検知 │
 └──────────────────────────────────────────────────────────────┘
 
 ┌─ voice-conversation/ ────────────────────────────────────────┐
@@ -60,6 +66,7 @@ Tailscale tailnet, plus a phone-style voice conversation system on top of it
 | `musephone/` | 共通層（`common/adb.py` = ADB UI操作、`common/dsp.py`、`common/framing.py` = Pi⇔VM フレーミング、`common/ssh.py`、`common/tunnel.py`）。phone-call 側の旧名モジュールは後方互換シム |
 | `dedicated-phone/phone-bridge/` | ADB 越しの端末操作。`phone.py`（操作）、`forwarder.py`（CONNECT 中継）、`watchdog.py`（監視）、`posts_lib.py` / `x_search.py`（X の収集）。配備先: `~/musephone/dedicated-phone/phone-bridge/`（実機未検証） |
 | `phone-call/` | 専用端末を「電話」として使う音声会話システム。`README.md` にモジュール構成・セットアップ、`DESIGN.md` に設計、`docs/decisions.md` に実測根拠。代表モジュール: `test_call.py` / `store_call.py` / `pi_bridge.py` / `bt_control.py` / `volume_control.py` / `android_control.py` / `precheck.py` / `pi_ssh.py` |
+| `xperia-muse/` | Xperia上のClaudeアプリ操作。`xperia_muse_input.py`（SENDインテント入力・送信・返信完了検知）、`muse-watch/`（Accessibility＋通知リスナーの常駐アプリ）。詳細は `xperia-muse/README.md` |
 | `scripts/` | `test_all.sh`（全 suite 並列実行）、`check_secrets.sh`（秘密値・禁止ファイル検査） |
 | `voice-conversation/voice-system/` | 音声会話の本体。`queue_server.py`（台帳）、`relay/relay.py`（端末側の中継）、`relay/vm_poller.py`（VM側ポーラ）、`client.html`（通話クライアント）、`voice_worker.py`（STT＋相槌）、`token_keeper.py`（Liveトークン補充）、`diag.py`（構造化ログ・マスク）、`retry.py`（バックオフ） |
 | `docs/audit-round8.md` | 実機未検証一覧 U1〜U16 の正本、ラウンド8 の修正ログ・ゲート実測（`audit-round6.md` / `audit-round7.md` は履歴文書） |

@@ -1,0 +1,4 @@
+*.apk
+*.keystore
+build/
+__pycache__/
