@@ -21,7 +21,17 @@ file so restarts do not duplicate work.
 
 Usage: vm_poller.py [--once] [--interval 5]
 """
-import hashlib, json, os, subprocess, sys, tempfile, threading, time, urllib.request, urllib.error, wave
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+import urllib.error
+import wave
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(BASE)

@@ -16,18 +16,29 @@ re-runs `adb tcpip 5555` (or reads the new wireless-debugging port), so the
 watchdog can only wait and keep trying gently; it logs that state.
 """
 import json
+import os
 import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
 
+# 単体配備時は repo root 相当 (../..) に musephone/ を配置すること。
+_REPO_ROOT = os.path.abspath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from musephone.common.adb import AdbTarget, resolve_adb  # noqa: E402
+
 BASE = Path(__file__).resolve().parent
 CFG = json.loads((BASE / "config.json").read_text())
-ADB = str(BASE.parent / "platform-tools" / "adb")
+ADB = resolve_adb(BASE)
 SERIAL = CFG["serial"]
 INTERVAL = CFG.get("check_interval_seconds", 45)
 LOGDIR = BASE / "logs"
+
+target = AdbTarget(ADB, SERIAL)
 
 
 def log(msg):
@@ -37,10 +48,6 @@ def log(msg):
     with path.open("a", encoding="utf-8") as f:
         f.write(line + "\n")
     print(line, flush=True)
-
-
-def run(args, timeout=30):
-    return subprocess.run(args, capture_output=True, text=True, timeout=timeout)
 
 
 def port_listening(port):
@@ -54,7 +61,7 @@ def port_listening(port):
 
 def device_state():
     try:
-        r = run([ADB, "devices"], timeout=20)
+        r = target.run("devices", timeout=20, use_serial=False, retry=False)
     except Exception as e:  # noqa: BLE001
         return f"error:{e}"
     for line in r.stdout.splitlines():
@@ -66,7 +73,7 @@ def device_state():
 
 def probe():
     try:
-        r = run([ADB, "-s", SERIAL, "shell", "echo", "ok"], timeout=25)
+        r = target.run("shell", "echo", "ok", timeout=25, retry=False)
         return "ok" in r.stdout
     except Exception:  # noqa: BLE001
         return False
@@ -74,11 +81,11 @@ def probe():
 
 def reconnect():
     try:
-        run([ADB, "disconnect", SERIAL], timeout=20)
+        target.disconnect(timeout=20)
     except Exception:  # noqa: BLE001
         pass
     try:
-        r = run([ADB, "connect", SERIAL], timeout=60)
+        r = target.connect(timeout=60)
         return (r.stdout + r.stderr).strip()
     except Exception as e:  # noqa: BLE001
         return f"connect error: {e}"
@@ -86,7 +93,6 @@ def reconnect():
 
 def main():
     log(f"watchdog started (serial={SERIAL}, target={CFG['phone_ip']}:{CFG['phone_port']})")
-    fwd_proc = None
     fwd_log = None
     last_state = None
     last_heartbeat = 0
@@ -103,7 +109,7 @@ def main():
                     except OSError:
                         pass
                 fwd_log = open(BASE / "forwarder.log", "ab")
-                fwd_proc = subprocess.Popen(
+                subprocess.Popen(
                     [sys.executable, str(BASE / "forwarder.py"),
                      "--target-host", CFG["phone_ip"],
                      "--target-port", str(CFG["phone_port"]),

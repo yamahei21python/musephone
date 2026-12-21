@@ -11,13 +11,30 @@ pkg install -y python
 mkdir -p ~/relay
 cd ~/relay
 fetch() {
-  for i in 1 2 3 4 5; do
-    curl -sO --retry 3 --retry-all-errors "$BASE/pub/$1"
-    [ -s "$1" ] && return 0
-    sleep 3
+  name=$1
+  i=1
+  while [ "$i" -le "${FETCH_ATTEMPTS:-5}" ]; do
+    rm -f "$name.part"
+    # -fsS: HTTP 404/500 must fail, not save an error page as the script.
+    if curl -fsS --max-time 60 -o "$name.part" "$BASE/pub/$name" \
+       && verify_download "$name" "$name.part"; then
+      mv "$name.part" "$name"
+      return 0
+    fi
+    rm -f "$name.part"
+    sleep "${FETCH_SLEEP:-3}"
+    i=$((i+1))
   done
-  echo "FETCH FAILED: $1"
+  echo "FETCH FAILED: $name"
   return 1
+}
+verify_download() {
+  case "$1" in
+    relay.py) grep -q 'relay.py' "$2" ;;
+    relay-run.sh) grep -q 'relay.py' "$2" ;;
+    client.html) grep -q -E '<!DOCTYPE html>|<html' "$2" ;;
+    *) grep -q . "$2" ;;
+  esac
 }
 fetch relay.py || exit 1
 fetch relay-run.sh || exit 1

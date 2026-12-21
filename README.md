@@ -16,7 +16,7 @@ Tailscale tailnet, plus a phone-style voice conversation system on top of it
 
 ## 構成
 
-2つのサブシステムは独立して動くが、後者が前者の上に乗っている。
+4つのサブシステムは独立して動くが、phone-call は dedicated-phone の上に乗り、voice-conversation と xperia-muse は別系統。
 
 ```
 ┌─ dedicated-phone/ ───────────────────────────────────────────┐
@@ -24,10 +24,24 @@ Tailscale tailnet, plus a phone-style voice conversation system on top of it
 │    ↑ ADB over Tailscale                                      │
 │    │   adb は HTTP CONNECT を話せないので、TCP フォワーダが    │
 │    │   127.0.0.1:15555 → tailnet プロキシ(3130) → 端末:5555   │
-│  [VM] phone.py / forwarder.py / watchdog.py                   │
+│  [VM] dedicated-phone/phone-bridge/                          │
+│       phone.py / forwarder.py / watchdog.py                  │
 │    ├ 画面の読み取りは OCR ではなく uiautomator dump            │
 │    ├ 操作できるアプリは許可リスト制（X / 設定 / Tailscale）    │
 │    └ 操作数と時間の上限で自動停止（AUTO-STOP）                 │
+└──────────────────────────────────────────────────────────────┘
+
+┌─ phone-call/ ────────────────────────────────────────────────┐
+│  店舗 ←povo音声通話→ Xperia ←BT HFP(SCO)/USB ADB→ Raspberry Pi │
+│    ├ Pi: pi_bridge.py 常駐（SCO録音/再生、発信、BT再接続）      │
+│    └ VM: test_call.py / store_call.py / gemini_live.py         │
+│         （Opus中継・Gemini Live・会話制御・ジョブ管理）         │
+└──────────────────────────────────────────────────────────────┘
+
+┌─ xperia-muse/ ───────────────────────────────────────────────┐
+│  [VM] xperia_muse_input.py ──SSH──► [Pi] ──USB ADB──► Xperia │
+│    ├ SENDインテントでClaudeアプリへ日本語入力・送信            │
+│    └ Muse Watch常駐アプリ（画面状態＋会話通知）で返信完了検知 │
 └──────────────────────────────────────────────────────────────┘
 
 ┌─ voice-conversation/ ────────────────────────────────────────┐
@@ -49,8 +63,13 @@ Tailscale tailnet, plus a phone-style voice conversation system on top of it
 
 | パス | 内容 |
 |---|---|
-| `dedicated-phone/` | ADB 越しの端末操作。`phone.py`（操作）、`forwarder.py`（CONNECT 中継）、`watchdog.py`（監視）、`posts_lib.py` / `x_search.py`（X の収集） |
-| `voice-conversation/voice-system/` | 音声会話の本体。`queue_server.py`（台帳）、`relay/relay.py`（端末側の中継）、`client.html`（通話クライアント）、`voice_worker.py`（STT＋相槌） |
+| `musephone/` | 共通層（`common/adb.py` = ADB UI操作、`common/dsp.py`、`common/framing.py` = Pi⇔VM フレーミング、`common/ssh.py`、`common/tunnel.py`）。phone-call 側の旧名モジュールは後方互換シム |
+| `dedicated-phone/phone-bridge/` | ADB 越しの端末操作。`phone.py`（操作）、`forwarder.py`（CONNECT 中継）、`watchdog.py`（監視）、`posts_lib.py` / `x_search.py`（X の収集）。配備先: `~/musephone/dedicated-phone/phone-bridge/`（実機未検証） |
+| `phone-call/` | 専用端末を「電話」として使う音声会話システム。`README.md` にモジュール構成・セットアップ、`DESIGN.md` に設計、`docs/decisions.md` に実測根拠。代表モジュール: `test_call.py` / `store_call.py` / `pi_bridge.py` / `bt_control.py` / `volume_control.py` / `android_control.py` / `precheck.py` / `pi_ssh.py` |
+| `xperia-muse/` | Xperia上のClaudeアプリ操作。`xperia_muse_input.py`（SENDインテント入力・送信・返信完了検知）、`muse-watch/`（Accessibility＋通知リスナーの常駐アプリ）。詳細は `xperia-muse/README.md` |
+| `scripts/` | `test_all.sh`（全 suite 並列実行）、`check_secrets.sh`（秘密値・禁止ファイル検査） |
+| `voice-conversation/voice-system/` | 音声会話の本体。`queue_server.py`（台帳）、`relay/relay.py`（端末側の中継）、`relay/vm_poller.py`（VM側ポーラ）、`client.html`（通話クライアント）、`voice_worker.py`（STT＋相槌）、`token_keeper.py`（Liveトークン補充）、`diag.py`（構造化ログ・マスク）、`retry.py`（バックオフ） |
+| `docs/audit-round8.md` | 実機未検証一覧 U1〜U16 の正本、ラウンド8 の修正ログ・ゲート実測（`audit-round6.md` / `audit-round7.md` は履歴文書） |
 | `voice-conversation/live-test/` | Gemini Live の挙動を確かめた使い捨てプローブ群。設計判断の根拠がここにある |
 | `voice-conversation/stt-test/` | STT のベンチマーク |
 | `REVIEW-20261030.md` | 全ファイル精読による棚卸し。バグ 22 件・不要ファイル 14 件・改善提案 15 件と、その対応結果 |
@@ -83,6 +102,27 @@ Gemini の API キーは環境変数 `GEMINI_API_KEY` か `.gemini_key`（600 �
 
 ---
 
+## テスト
+
+全 suite をまとめて実行する（4 suite 並列、ネットワーク・実機不要）。
+
+```sh
+sh scripts/test_all.sh
+```
+
+実測件数（ラウンド8後）: musephone/common 149 / phone-bridge 33 /
+phone-call 519（skip 5: 録音 fixture 4 + 実網 1）/ voice-system Python 63 +
+client checks 88（合計 Python 764）。client checks は `node` 必須
+（無い環境では skip）。最新のゲート実測は `docs/audit-round8.md` を参照。
+
+phone-call だけ実行する場合:
+
+```sh
+cd phone-call && python3 -m unittest discover -s tests -q
+```
+
+---
+
 ## このリポジトリに含めていないもの
 
 - 資格情報（`.auth_token` / `.gemini_key` / `.token` / `.env`）と SQLite の実データ
@@ -92,9 +132,11 @@ Gemini の API キーは環境変数 `GEMINI_API_KEY` か `.gemini_key`（600 �
 ## セキュリティ上の前提
 
 - ADB は端末の全権。tailnet 内に限定し、第三者と共有しないこと
-- 台帳サービスは全エンドポイントで Bearer 認証。`/health` と `/client` のみ公開
-- 中継はトークン未設定時に全保護エンドポイントを拒否する（fail-closed）
+- 台帳サービスは全エンドポイントで Bearer 認証。公開は `/health` / `/client` と `/pub/*` の明示 allowlist（`setup.sh` / `relay.py` / `relay-run.sh` / `client.html`）のみ
+- 中継はトークン未設定時に全保護エンドポイントを拒否する（fail-closed）。公開は `/health` / `/client` と localhost 限定の `/setup/token/<hex>`（トークン未設定時のみ）
+- 実機未検証（token 権限・公開エンドポイント）は `docs/audit-round8.md` U12 を参照
 - 診断ログは資格情報らしいキーを書く前にマスクする（`diag.py`）
+- コミット時の秘密値混入検査: `git config core.hooksPath .githooks`（`.githooks/pre-commit` が `scripts/check_secrets.sh` を実行）
 
 ## ライセンス
 

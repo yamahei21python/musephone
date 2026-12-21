@@ -19,20 +19,22 @@ Muse の VM から、自宅の専用 Android 端末（Xperia Ace III / au SOG08 
 ```
 
 ## 3. 成果物一覧
-| 成果物 | 内容 | 置き場所（Muse ワークスペース） |
+| 成果物 | 内容 | 置き場所（~/musephone 基準） |
 |---|---|---|
-| 要件定義書 v1.1 | 目的・範囲・前提条件・機能要件 F1–F15・受入基準・フェーズ計画 | research/x-automation/requirements-v1.1.md |
-| Phase 0.5 実施手順書・結果記録 | ACL 案、接続手順、実施結果、教訓、進捗 | research/x-automation/phase05-runbook.md |
-| TCP フォワーダ | adb が使えない CONNECT プロキシ越しに ADB を通す中継 | tools/phone-bridge/forwarder.py |
-| 操作ラッパー | 許可リスト・操作上限・自動停止・ログを強制する CLI | tools/phone-bridge/phone.py |
-| 監視プログラム | フォワーダ再起動＋adb 自動再接続（45 秒間隔） | tools/phone-bridge/watchdog.py |
-| 接続設定 | 端末 IP・ポート等の一元管理 | tools/phone-bridge/config.json |
-| サービス導入スクリプト | watchdog の systemd 常駐化（VM 入れ替え後の復旧用） | tools/phone-bridge/install-service.sh |
-| 共通ライブラリ | UI ツリーの解析・投稿の切り分け・スクロール収集（順位指定・広告除外）の共通部品 | tools/phone-bridge/posts_lib.py |
-| 検索ワンコマンド | キーワードから検索・収集・JSON 保存まで一括（日本語は候補確定のみ目視介助） | tools/phone-bridge/x_search.py |
-| 投稿詳細取得 | 1 件の投稿を開いて指標・返信・続きを取得（広告は拒否） | tools/phone-bridge/post_detail.py |
-| クリーンアップ | 30 日超のログ・スクショを毎週自動削除（systemd タイマー） | tools/phone-bridge/cleanup.py |
-| platform-tools | adb 本体（永続配置済み） | tools/platform-tools/ |
+| 要件定義書 v1.1 | 目的・範囲・前提条件・機能要件 F1–F15・受入基準・フェーズ計画 | dedicated-phone/requirements-v1.1.md |
+| Phase 0.5 実施手順書・結果記録 | ACL 案、接続手順、実施結果、教訓、進捗 | dedicated-phone/phase05-runbook.md |
+| TCP フォワーダ | adb が使えない CONNECT プロキシ越しに ADB を通す中継 | dedicated-phone/phone-bridge/forwarder.py |
+| 操作ラッパー | 許可リスト・操作上限・自動停止・ログを強制する CLI | dedicated-phone/phone-bridge/phone.py |
+| 監視プログラム | フォワーダ再起動＋adb 自動再接続（45 秒間隔） | dedicated-phone/phone-bridge/watchdog.py |
+| 接続設定 | 端末 IP・ポート等の一元管理 | dedicated-phone/phone-bridge/config.json |
+| サービス導入スクリプト | watchdog の systemd 常駐化（VM 入れ替え後の復旧用） | dedicated-phone/phone-bridge/install-service.sh |
+| 共通ライブラリ | UI ツリーの解析・投稿の切り分け・スクロール収集（順位指定・広告除外）の共通部品 | dedicated-phone/phone-bridge/posts_lib.py |
+| 検索ワンコマンド | キーワードから検索・収集・JSON 保存まで一括（日本語は候補確定のみ目視介助） | dedicated-phone/phone-bridge/x_search.py |
+| 投稿詳細取得 | 1 件の投稿を開いて指標・返信・続きを取得（広告は拒否） | dedicated-phone/phone-bridge/post_detail.py |
+| クリーンアップ | 30 日超のログ・スクショを毎週自動削除（systemd タイマー） | dedicated-phone/phone-bridge/cleanup.py |
+| platform-tools | adb 本体（永続配置済み） | ~/musephone/dedicated-phone/platform-tools/ |
+
+※実機での新パス配備は未検証（§8 の履歴パスを除く）。
 
 ## 4. 実証済みの結果（2026-10-28 実施）
 - ✅ Tailscale 越しの ADB ペアリング成功（同一 LAN の踏み台は不要と確認）
@@ -76,8 +78,8 @@ Muse の VM から、自宅の専用 Android 端末（Xperia Ace III / au SOG08 
 ## 8. 関連資料・その他の成果物（調査フェーズほか）
 | 資料 | 内容 | 置き場所 |
 |---|---|---|
-| 経路調査レポート | スマホ操作の 8 つの経路比較、Mobilerun 等のフレームワーク調査、X 自動化のルール整理 | research/x-automation/README.md |
-| 無料リレー計画メモ | VM を中継ハブにする構成の初期設計（本実装の原型） | research/x-automation/free-relay-plan.md |
+| 経路調査レポート | スマホ操作の 8 つの経路比較、Mobilerun 等のフレームワーク調査、X 自動化のルール整理 | dedicated-phone/README.md |
+| 無料リレー計画メモ | VM を中継ハブにする構成の初期設計（本実装の原型） | dedicated-phone/free-relay-plan.md |
 | 無料 X データ取得の調査 | 公式 API・FxTwitter/VxTwitter・twscrape 等の可否を実測したメモ | research/x-free/README.md |
 | Jira 形式チケット集 | 要件を Jira 形式に変換した 20 チケット（Epic＋19件、ローカルのみ・未公開） | research/x-automation/jira/jira-tickets.md、jira-import.csv |
 | 検索結果サンプル | x_search の出力 JSON（キーワード「うどん」上位 5 件） | research/x-automation/searches/ |

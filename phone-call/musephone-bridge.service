@@ -1,0 +1,14 @@
+[Unit]
+Description=musephone audio bridge (SCO <-> VM)
+After=pipewire.service wireplumber.service
+Wants=pipewire.service wireplumber.service
+
+[Service]
+# リポジトリルート (例: ~/musephone) 直下の phone-call/ を前提。実機での新パス配備は未検証。
+WorkingDirectory=%h/musephone/phone-call
+ExecStart=/usr/bin/python3 %h/musephone/phone-call/pi_bridge.py --serve --port 19001 --prebuffer-ms 500
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

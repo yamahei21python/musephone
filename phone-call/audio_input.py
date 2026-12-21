@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""相手音声の入力前処理: 呼出音カット + ゲイン正規化 (VM側)。
+
+背景 (2026-12-20 test-call4):
+- 応答前の呼出音 (400Hz/880Hzトーン、RMS最大約7800) がそのまま
+  Gemini Liveへ送られ、相手の第一声 (「依頼者です。」RMS約2400) の
+  文字起こしが崩れた。録音再生検証では、発話区間切り出し+ピーク
+  正規化×1.97で正確に認識できた。
+- 対策: (1) 応答検出 (ゲート解放) 前の音声はLiveへ送らず、微小ディザ
+  ノイズ (dsp.dither_frame、振幅±30、RMS約17) を返す。
+  第一声を取りこぼさないよう直近800msをリングバッファに保持し、
+  解放時に発話開始直前からまとめて送る。
+  (2) 解放後は適応ゲイン正規化 (AGC) で発話レベルを目標RMSへ寄せる。
+
+フレームは20ms (16kHz mono PCM16, 320サンプル) 前提。
+"""
+import math
+import struct
+from collections import deque
+
+from dsp import (dither_frame, frame_rms, pcm_samples as _samples,
+                 is_tone_frame)
+
+# --- パラメータ根拠 (test-call4-user.wav 実測) ---
+# 呼出音区間: RMS 6700〜8000、クレストファクタ (peak/RMS) 約2.3、
+#   スペクトル集中度 (最大ビン電力/全電力) 0.49〜0.60、ピーク400/880Hz
+# 発話区間 (5.5〜6.2秒): 100ms RMS 1000〜4300、クレスト約5.5、
+#   集中度0.43以下。無音区間RMSはほぼ0。
+# 2026-12-20 SCO音量目標6化に伴い閾値を下げる: 音量15の発話RMS数千が
+# 目標6 (約18〜22dB低下、振幅約0.09倍) では数百程度になる見込み。
+# job=11 (音量1) では最大RMS151で旧閾値450に届かず会話不成立だった。
+# 録音を0.09倍スケールした事前検証で、閾値180では呼出音で解放されず
+# 発話で解放された。無音区間RMSはほぼ0 (job=11でも0〜3) なので
+# 180でも無音誤解放の余地は小さい。
+SPEECH_RMS_MIN = 60         # 発話とみなす最小RMS (無音は~0〜3)
+                            # job=12 (SCO目標6) は発話フレーム中央値RMS約390、
+                            # 静かな相手・子音は100未満もありうるため180から下げる。
+                            # 呼出音はトーン判定+解放保留ガードで弾く
+GATE_SPEECH_FRAMES = 8      # 直近12フレーム中8フレーム発話で解放 (160ms)
+GATE_WINDOW = 12
+# LINE (external) 用: 2026-12-20 line-call-user.wav 実測。LINE呼出メロディは
+# RMS60以上の非トーンフレームが混じり、閾値45以下 or 必要数5以下では
+# 呼出中 (frame60) に誤解放した。一方で応答後の発話はRMS最大約300と
+# 小さく疎で、電話用8/12ではframe345まで解放が遅れた。閾値60を維持し
+# 必要数だけ6/12に緩めると、呼出中は解放せず発話frame276で解放する。
+LINE_GATE_SPEECH_FRAMES = 6
+# 閾値180化で、通常音量の呼出音のうちトーン判定を外れたフレーム
+# (クレスト/集中度の境界) が発話に数えられ誤解放した (test-call4
+# 実録音で0.92秒に解放)。呼出音区間はトーン判定フレームが密に
+# 現れるため、直近500msにトーンが3フレーム以上あれば解放を保留する。
+# 応答で呼出音が止まれば500ms後に解放され、第一声は800msリング
+# バッファから送られるので取りこぼさない。
+GATE_TONE_WINDOW = 25       # 500ms
+GATE_TONE_MAX = 3
+RING_FRAMES = 40            # 800ms保持
+FLUSH_PREROLL = 5           # 発話開始の100ms前から送る (子音の頭を守る)
+
+TARGET_RMS = 4000.0         # 約-18dBFS (フレームRMS基準)
+GAIN_MIN = 0.4
+# SCO音量は反響回避のため目標6に固定し、不足分は内部増幅で補う
+# (2026-12-20本人指摘)。job=12は発話中央値RMS約390で約10倍必要、
+# より静かな相手 (RMS125) でも目標へ届くよう上限32倍 (約30dB)。
+# 無音RMS~0〜3で、出力側エクスパンダも併用するためノイズ増幅は限定的。
+GAIN_MAX = 32.0
+GAIN_PRIME_MAX = 24.0       # 第一声から目標近辺で送るための初期ゲイン上限
+GAIN_INIT = 1.5
+AGC_RMS_MIN = 35            # ゲート閾値未満の静かな発話フレームでもAGCを更新する
+EXPANDER_RMS = 30           # これ未満は比例減衰し、無音・微小ノイズを持ち上げない
+SOFT_CLIP = 24000           # これを超えたらtanhで滑らかに圧縮
+HARD_LIMIT = 31000
+
+
+# DFT表・spectral_concentration・is_tone_frame は dsp.py へ移設。
+# is_tone_frame は既存 import 互換のため残す。
+
+
+def is_speech_frame(samples, rms):
+    return rms >= SPEECH_RMS_MIN and not is_tone_frame(samples, rms)
+
+
+class GainNormalizer:
+    """適応ゲイン正規化 (AGC)。
+
+    - 発話らしいフレーム (RMS>=SPEECH_RMS_MIN) でのみゲインを更新し、無音では凍結
+      (無音でゲインが暴れてノイズを持ち上げるのを防ぐ)。
+    - 下げる方向は速く (クリッピング回避)、上げる方向は遅く
+      (音量のうねり防止)。1フレームあたりの変化量に上限を付ける。
+    - 出力はソフトクリップで上限を保証する。
+    """
+
+    def __init__(self, target_rms=TARGET_RMS, gain_init=GAIN_INIT):
+        self.target_rms = target_rms
+        self.gain = gain_init
+        self.rms_smooth = None
+
+    def prime(self, rms):
+        """ゲート解放時、バッファ内発話RMSから初期ゲインを決める。"""
+        if rms > 0:
+            self.gain = max(1.0, min(GAIN_PRIME_MAX, self.target_rms / rms))
+            self.rms_smooth = rms
+        return self.gain
+
+    def process(self, pcm):
+        samples = _samples(pcm)
+        if not samples:
+            return pcm
+        rms = frame_rms(samples)
+        if rms >= AGC_RMS_MIN:
+            if self.rms_smooth is None:
+                self.rms_smooth = rms
+            else:
+                # 大きい音には速く追随 (クリッピング回避)、
+                # 小さい音への追随は緩やかに (ゲインのうねり防止)
+                alpha = 0.35 if rms > self.rms_smooth else 0.12
+                self.rms_smooth = (1 - alpha) * self.rms_smooth + alpha * rms
+            desired = max(GAIN_MIN, min(GAIN_MAX,
+                                        self.target_rms / self.rms_smooth))
+            # 変化速度制限は倍率基準: 上げ+4%/frame (約+0.34dB、
+            # 8→24倍を発話約0.6秒で到達)、下げ-10%/frameで速く逃がす。
+            # 旧+0.02/frame絶対値では高ゲイン域で目標到達が数秒遅れた。
+            if desired > self.gain:
+                self.gain = min(desired, self.gain * 1.04)
+            else:
+                self.gain = max(desired, self.gain * 0.90)
+        g = self.gain
+        if rms < EXPANDER_RMS:
+            # 無音・微小ノイズは比例減衰 (高ゲイン時のヒス・エコー増幅防止)。
+            # 発話の尾はRMS30以上で通常ゲインのまま通る
+            g *= rms / EXPANDER_RMS
+        out = []
+        for s in samples:
+            v = s * g
+            if v > SOFT_CLIP:
+                v = SOFT_CLIP + (HARD_LIMIT - SOFT_CLIP) * math.tanh(
+                    (v - SOFT_CLIP) / (HARD_LIMIT - SOFT_CLIP))
+            elif v < -SOFT_CLIP:
+                v = -SOFT_CLIP + (HARD_LIMIT - SOFT_CLIP) * math.tanh(
+                    (v + SOFT_CLIP) / (HARD_LIMIT - SOFT_CLIP))
+            out.append(int(max(-HARD_LIMIT, min(HARD_LIMIT, v))))
+        if not any(out):
+            # ゲート解放後の無音でも全ゼロPCMはLive切断要因 (§4) のため
+            # 微小ディザへ差し替える
+            return dither_frame(len(out))
+        return struct.pack(f"<{len(out)}h", *out)
+
+
+class InputProcessor:
+    """呼出音カット + ゲイン正規化を束ねる状態機械。
+
+    process(pcm) -> Liveへ送るPCMのリスト (解放前は微小ディザ1フレーム)。
+    ゲート解放前は dither_frame の微小ディザフレームを返し、解放フレームで
+    [バッファ内の発話開始直前〜現在] を正規化してまとめて返す。
+    解放後は正規化したフレームをそのまま返す。
+    """
+
+    def __init__(self, profile="phone"):
+        if profile not in ("phone", "line"):
+            raise ValueError(f"unknown profile: {profile}")
+        self.profile = profile
+        self.gate_speech_frames = (
+            LINE_GATE_SPEECH_FRAMES if profile == "line"
+            else GATE_SPEECH_FRAMES)
+        self.gate_released = False
+        self.ring = deque(maxlen=RING_FRAMES)  # (pcm, is_speech, rms)
+        self.recent_speech = deque(maxlen=GATE_WINDOW)
+        self.recent_tone = deque(maxlen=GATE_TONE_WINDOW)
+        self.normalizer = GainNormalizer()
+        self.held_frames = 0       # 送らなかった (無音化した) フレーム数
+        self.tone_frames = 0
+        self.flushed_frames = 0
+
+    def process(self, pcm):
+        samples = _samples(pcm)
+        rms = frame_rms(samples)
+        if self.gate_released:
+            return [self.normalizer.process(pcm)]
+        tone = is_tone_frame(samples, rms)
+        speech = rms >= SPEECH_RMS_MIN and not tone
+        if tone:
+            self.tone_frames += 1
+        self.ring.append((pcm, speech, rms))
+        self.recent_speech.append(speech)
+        self.recent_tone.append(tone)
+        if (sum(self.recent_speech) >= self.gate_speech_frames
+                and sum(self.recent_tone) < GATE_TONE_MAX):
+            return self._release()
+        self.held_frames += 1
+        return [dither_frame(len(pcm) // 2)]
+
+    def _release(self):
+        self.gate_released = True
+        frames = list(self.ring)
+        # 発話開始位置: 直近の連続発話の先頭を探す
+        first = len(frames) - 1
+        while first > 0 and (frames[first - 1][1]
+                             or frames[first - 1][2] >= SPEECH_RMS_MIN / 2):
+            first -= 1
+        start = max(0, first - FLUSH_PREROLL)
+        speech_rms = sorted(r for _p, sp, r in frames[start:] if sp)
+        if speech_rms:
+            # 二乗平均は大きいフレームに引かれて初期ゲインが不足するため、
+            # 中央値でprimeし、第一声の静かな部分も目標近辺で送る
+            self.normalizer.prime(speech_rms[len(speech_rms) // 2])
+        out = [self.normalizer.process(p) for p, _sp, _r in frames[start:]]
+        self.flushed_frames = len(out)
+        self.ring.clear()
+        return out
+
+    def stats(self):
+        return {"gate_released": self.gate_released,
+                "held_frames": self.held_frames,
+                "tone_frames": self.tone_frames,
+                "flushed_frames": self.flushed_frames,
+                "gain": round(self.normalizer.gain, 2)}

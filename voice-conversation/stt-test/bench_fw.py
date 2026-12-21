@@ -1,4 +1,6 @@
-import sys, time, wave
+import sys
+import time
+import wave
 import numpy as np
 from faster_whisper import WhisperModel
 

@@ -27,6 +27,8 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 QUEUE = os.environ.get("QUEUE_URL", "http://127.0.0.1:8765")
 RELAY = os.environ.get("RELAY_URL", "http://127.0.0.1:18765")
 TOKEN_PATH = os.path.join(BASE, ".auth_token")
+MAILBOX_CAPACITY = 5   # the relay's FIFO cap; targeting more can never succeed
+MINT_PAUSE = 0.2       # pause between mints when topping up several tokens
 
 
 def device_token():
@@ -87,20 +89,28 @@ def stock_level():
     return None
 
 
-def top_up():
+def _hint_headers(hint):
+    class _H:
+        def get(self, name):
+            if name == "Retry-After" and hint is not None:
+                return str(hint)
+            return None
+    return _H()
+
+
+def top_up(attempt=0):
     """Mint one token into the relay mailbox. Returns (ok, wait_seconds).
 
     wait_seconds is set when the queue asked us to slow down; the caller
-    sleeps that long instead of its normal interval.
+    sleeps that long instead of its normal interval. ``attempt`` feeds the
+    exponential backoff when the server sends no Retry-After header.
     """
     code, data, hint = call(QUEUE, "POST", "/token/live")
     if code == 423:
         log("queue is stopped; not minting")
         return False, hint or 120.0
     if code in retry.RETRYABLE_STATUS:
-        wait = retry.wait_for(code, None, attempt=0)
-        if hint is not None:
-            wait = min(60.0, hint)
+        wait = retry.wait_for(code, _hint_headers(hint), attempt=attempt)
         log(f"queue busy ({code}); backing off {wait:.0f}s")
         return False, wait
     if code != 200 or not data.get("token_name"):
@@ -124,10 +134,11 @@ def arg(name, default):
 def main():
     once = "--once" in sys.argv
     interval = float(arg("--interval", 120))
-    target = int(arg("--target", 2))
+    target = max(0, min(int(arg("--target", 2)), MAILBOX_CAPACITY))
     if not TOKEN:
         raise SystemExit(f"device token not found: {TOKEN_PATH}")
     log(f"started (queue={QUEUE}, relay={RELAY}, interval={interval}s, target={target})")
+    attempt = 0
     while True:
         wait = interval
         try:
@@ -135,17 +146,34 @@ def main():
             if level is None:
                 # Older relay without /token/state: mint blind and let the
                 # relay's own cap + 25 min TTL bound the stack.
-                _, wait = top_up()
+                ok, wait = top_up(attempt)
+                attempt = 0 if ok else attempt + 1
             elif level < target:
                 log(f"mailbox low ({level}/{target})")
-                while level is not None and level < target:
-                    ok, hint = top_up()
+                # Bounded top-up: at most the missing slots (capacity was
+                # clamped above), and stop as soon as the reported count
+                # does not grow — a stale/legacy /token/state must not turn
+                # this into an endless mint loop.
+                budget = max(0, target - level)
+                while level is not None and level < target and budget > 0:
+                    ok, hint = top_up(attempt)
                     if not ok:
                         # Honour the server's Retry-After instead of
                         # knocking again on the next fixed tick.
                         wait = hint if hint is not None else interval
+                        attempt = attempt + 1 if hint is not None else 0
                         break
-                    level = stock_level()
+                    attempt = 0
+                    budget -= 1
+                    new_level = stock_level()
+                    if new_level is None or new_level <= level:
+                        if new_level is not None:
+                            log(f"mailbox did not grow ({level} -> {new_level}); stopping this cycle")
+                        level = new_level
+                        break
+                    level = new_level
+                    if level < target and budget > 0:
+                        time.sleep(MINT_PAUSE)
         except Exception as e:  # a bad cycle must not kill the service
             log(f"cycle error: {e}")
         if once:

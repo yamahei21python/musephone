@@ -44,10 +44,10 @@ Tailscale管理コンソール（Access controls）に、運用開始時に以�
 - connectが offline になる: 端末側で「USBデバッグの許可を取り消す」を実行し、手順4からやり直す
 - そもそもTailscale越しに通らない場合: 代替案（同一LAN内に踏み台を置く構成）への切替をユーザーと判断する（未決事項6）
 
-## 3. VM側の実装状況（2026-10-28時点）
-- V1 platform-tools: ✅ 永続配置済み（~/workspace/tools/platform-tools、adb v37.0.1）
+## 3. VM側の実装状況（2026-10-28時点）※実機での新パス配備は未検証
+- V1 platform-tools: ✅ 永続配置済み（~/musephone/dedicated-phone/platform-tools、adb v37.0.1）
 - V4 フォワーダ: ✅ 実装済み。ローカルの疑似プロキシ＋エコーサーバでCONNECT中継のテストに合格。実tailnet経由はPhase 0.5で検証
-- V7 操作ラッパー: ✅ 実装済み（~/workspace/tools/phone-bridge/phone.py）。端末なしで検証済みの項目: アプリ許可リストの拒否（F12）、操作上限での自動停止（F13）、日本語入力のMVP制限、操作ログ出力（F9）。スクショ/UIツリー/実タップはPhase 0.5以降に実機で検証
+- V7 操作ラッパー: ✅ 実装済み（~/musephone/dedicated-phone/phone-bridge/phone.py）。端末なしで検証済みの項目: アプリ許可リストの拒否（F12）、操作上限での自動停止（F13）、日本語入力のMVP制限、操作ログ出力（F9）。スクショ/UIツリー/実タップはPhase 0.5以降に実機で検証
 - V3 Tailscale参加: ✅ 完了（VM=<VM_IP>、端末sog08=<PHONE_IP>）
 - V6 ACL: ⏳ 本書の案を用意済み。5555固定後に適用
 
@@ -98,11 +98,11 @@ Tailscale管理コンソール（Access controls）に、運用開始時に以�
   - 状態変化のみログ（logs/watchdog-YYYYMMDD.log）、正常時は1時間に1回ハートビート
 - ラッパー `phone.py` 側にも、コマンド失敗時（not found/offline）に1回だけ自動再接続して再試行する処理を追加
 - 実証テスト合格: (1) `adb disconnect` → 約45秒で自動復旧 (2) フォワーダをkill → 自動再起動＋再接続で復旧
-- 限界: 端末を再起動すると5555が閉じるため、その間は復旧できない（ワイヤレスデバッグ画面で新しいポート確認＋ `adb tcpip 5555` の再実行が必要）。VM入れ替え時は /etc のユニットが消えるため `install-service.sh`（workspace内に保存）の再実行が必要
+- 限界: 端末を再起動すると5555が閉じるため、その間は復旧できない（ワイヤレスデバッグ画面で新しいポート確認＋ `adb tcpip 5555` の再実行が必要）。VM入れ替え時は /etc のユニットが消えるため `install-service.sh`（~/musephone/dedicated-phone/phone-bridge/ 内に保存）の再実行が必要
 
 ## 10. 投稿内容の取得方法（UIツリー収集、2026-10-28 確立）
 欲しい投稿の内容は、スクリーンショットの文字起こし（OCR）ではなく、画面の部品データ（UIツリー）を直接読んで取得する。投稿本文は最初からデジタルテキストとして返るため、正確で、帯域も少なくて済む。
-手順（実装: tools/phone-bridge/posts_lib.py の `collect()`、CLI は `x_search.py`）:
+手順（実装: dedicated-phone/phone-bridge/posts_lib.py の `collect()`、CLI は `x_search.py`）:
 1. 対象の検索結果画面で、下スワイプを数回行って先頭に戻す
 2. UIツリー（`phone.py dump`）を取得し、投稿を切り分ける。目印は @ハンドル で、その直前が表示名、後続の最長テキストが本文、「返信/リポスト/いいねする/インプレッション数」の直後の数値が指標
 3. 上スワイプで送りながら 2 を繰り返し、重複（同一ハンドル＋本文先頭）を除いて順番に数える
@@ -115,14 +115,14 @@ Tailscale管理コンソール（Access controls）に、運用開始時に以�
 - スクショは候補バー（日本語変換）や画像内容の確認など、ツリーに出ない情報の補助に限る
 
 ## 11. 高度化（2026-10-28 追加実装）
-### 11.1 検索のワンコマンド化: tools/phone-bridge/x_search.py
+### 11.1 検索のワンコマンド化: dedicated-phone/phone-bridge/x_search.py
 - `x_search.py start キーワード [--count N] [--tab top|latest]` で、X起動→検索タブ→入力→送信→収集→JSON保存までを一括実行する
 - 日本語キーワードは pykakasi（venv 内）でローマ字化して自動入力する。ただし漢字候補の確定はキーボード候補バーが UI ツリーに出ないため、`start` がスクショを撮って停止し、オペレーター（Claude）がスクショを読んで候補をタップした後 `x_search.py submit` で再開する二段構え
 - 実証: 「うどん」で実行し、上位 5 件の収集と JSON 保存（research/x-automation/searches/）を確認
-### 11.2 ログ・スクショの自動削除: tools/phone-bridge/cleanup.py
+### 11.2 ログ・スクショの自動削除: dedicated-phone/phone-bridge/cleanup.py
 - 30 日（仮決定どおり）を超えた操作ログ・監視ログ・作業スクショを削除する。検索結果 JSON は研究成果として対象外
 - systemd タイマー `phone-bridge-cleanup.timer` で毎週月曜 09:00 JST に自動実行（install-service.sh に同梱）
-### 11.3 投稿の全文取得: tools/phone-bridge/post_detail.py
+### 11.3 投稿の全文取得: dedicated-phone/phone-bridge/post_detail.py
 - 一覧で対象の投稿（ハンドル or 本文冒頭で指定、広告は拒否）を開き、詳細画面から日付・表示数・指標・返信（続きスレッド含む）を取得して一覧に戻る
 - **重要な発見**: 詳細画面では本文そのものが UI ツリーに出ない（一覧画面では出る）。そのため本ツールは「一覧の本文＋詳細の指標・返信＋詳細画面のスクショ」を統合して返す。本文が一覧で切れている場合はスクショを目視で読んで補う
 - 指標の対応付けは、ラベルと数値の x 座標の近さで行う（y 順ソートでは行内のラベルがすべて数値より前に来て誤対応するため）

@@ -10,7 +10,7 @@
   - ジョブキュー: queued → claimed → done/failed/cancelled、クライアントジョブIDで重複排除（R1/R2/N7）
   - 結果は永続保存し、未読は ACK されるまで再取得可能（R1）
   - claimed のリース切れ（既定180秒）は再キュー、上限3回で failed（R2）
-  - 全 API に端末トークン（Bearer）必須、/health と /client のみ公開（R3）。トークンは `.auth_token`（600権限、値はログ・画面に出さない）
+  - 全 API に端末トークン（Bearer）必須、公開は /health・/client と /pub/* の明示 allowlist（R3）。relay は /health・/client と localhost 限定・未設定時のみの /setup/token/<hex> を公開。トークンは `.auth_token`（600権限、値はログ・画面に出さない）
   - セッション開始/終了: 終了時は R4 のキュー側手順（待ちジョブ取消、実行中へ取消要求、新規投入とトークン発行を拒否、未読結果は保持）
   - `POST /token/live` — Gemini Live 用 Ephemeral token を制約ロック付き（モデル・指示・ツール固定、G6）で発行。キー未設定時は 503 を返す
   - `GET /client` — スマホ用 Web クライアント（下記）
@@ -20,7 +20,7 @@
 - `retry.py` — `Retry-After`（秒・HTTP-date 両対応）と 1→2→4→8 秒のバックオフ。純粋関数なのでテスト済み
 - `wav_lib.py` — PCM→WAV。44バイトヘッダの直書きが各所に散っていたのを1本化（`gemini_tts.py` が使用）
 - `POST /diag` — クライアント診断の受け口（queue と relay の両方）。通話が切れた理由を後から追う唯一の手段（`DESIGN.md §6`）
-- `tests/` — `./tests/run-tests.sh` で Python 28 件＋クライアント純粋部 68 件を実行。ネットワーク・実機不要
+- `tests/` — `./tests/run-tests.sh` で Python 63 件＋クライアント純粋部 88 checks を実行。ネットワーク・実機不要（client checks は `node` 必須、無い環境では skip）。結合テスト T4/T5 を含む。実機未検証は `docs/audit-round8.md` U8/U12/U13 を参照
 - `client.html` — スマホ用 Web クライアント。通話開始/終了ボタン、状態表示（待機/接続中/通話中/作業中（件数）/停止中/未読結果あり、F5）、テキストでのジョブ投入（音声接続までの代替）、未読結果の表示と ACK。初回のみ端末トークンを入力し端末内に保存
 - フック `voice-job-queue`（5秒間隔）: キューに queued があればワーカー（Muse）を起床させ、claim→実行→結果登録まで行う。キュー側の停止フラグが実質のゲート（停止中は起床しない）
 
@@ -97,5 +97,5 @@
 - トークン補充: `bash install-token-keeper.sh` で `voice-token-keeper.service` を導入（120 秒ごとに残数を確認、目標 2）。手動補充は不要になった
 - ログ: `VOICE_QUEUE_LOG=all|writes|off`（既定 `writes` = POST など書き込み系と全エラー。5 秒ポーラの GET でジャーナルを埋めないため）
 - パスの上書き: `VOICE_STT_PY`（ワーカーの python）`VOICE_WORKER`（ポーラ用）`PHONE_PY` `VOICE_TOKEN_FILE`。既定値は VM のレイアウトのまま
-- テスト: `./tests/run-tests.sh`（Python 28 件 + クライアント純粋部 68 件。ネットワーク・実機不要）。`client.html` の `BEGIN PURE` / `END PURE` の間は DOM に触れない純粋コードで、テストはその範囲を**配備物から直接読み出して**実行する。境界を壊すとテストが落ちる
+- テスト: `./tests/run-tests.sh`（Python 63 件 + クライアント純粋部 88 checks。ネットワーク・実機不要、`node` 無し時は client skip）。`client.html` の `BEGIN PURE` / `END PURE` の間は DOM に触れない純粋コードで、テストはその範囲を**配備物から直接読み出して**実行する。境界を壊すとテストが落ちる
 - 診断ログ: `DIAG_LEVEL=debug|info|warn|error|off`（既定 info）、`DIAG_FILE` で journal に加えてファイルにも追記。クライアントの通話イベントは `POST /diag` で relay の `relay.log` に入る。切れた通話はまず `client_live_close` の `code` を見る（1000=こちらから切断 / 1006=網断 / 1011=サーバ都合）

@@ -2,7 +2,12 @@
 # Installs the voice backend as a systemd system service.
 # Unit files under /etc do not survive VM replacement; re-run after replacement.
 set -e
+umask 077
 PROXY="${HTTPS_PROXY:-${https_proxy:-}}"
+if [ -z "$PROXY" ]; then
+  echo "HTTPS_PROXY is not set in this shell; cannot bake the proxy into the unit" >&2
+  exit 1
+fi
 cat > /etc/systemd/system/voice-queue.service <<UNIT
 [Unit]
 Description=Voice conversation backend (requirements v1.3)

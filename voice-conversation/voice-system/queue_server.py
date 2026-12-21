@@ -9,7 +9,10 @@ Stdlib-only HTTP service backed by SQLite. Implements:
   re-fetchable until ACKed (R1)
 - claimed jobs whose lease expires are re-queued, or failed after
   MAX_ATTEMPTS (R2)
-- Bearer-token auth on every endpoint except /health and /client (R3).
+- Bearer-token auth on every endpoint except /health, /client and the
+  read-only /pub/* allowlist (R3). /pub/* serves only the non-sensitive
+  relay bootstrap files (setup.sh, relay.py, relay-run.sh, client.html)
+  and is deliberately unauthenticated so a fresh phone can fetch them.
   Token and API-key values are never written to logs.
 - Session start/stop; stop performs the R4 queue-side sequence (cancel
   queued, flag running, refuse new jobs and token issuance; unread
@@ -38,7 +41,7 @@ import diag
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE, "queue.db")
-TOKEN_PATH = os.path.join(BASE, ".auth_token")
+TOKEN_PATH = os.environ.get("VOICE_TOKEN_FILE", os.path.join(BASE, ".auth_token"))
 GEMINI_KEY_PATH = os.path.join(BASE, ".gemini_key")
 CONFIG_PATH = os.path.join(BASE, "live_config.json")
 CLIENT_PATH = os.path.join(BASE, "client.html")
@@ -148,8 +151,18 @@ class BadBody(Exception):
 
 MAX_JSON_BODY = 1024 * 1024  # 1 MB; audio has its own larger path
 
-with open(TOKEN_PATH, "r", encoding="utf-8") as fh:
-    DEVICE_TOKEN = fh.read().strip()
+def load_device_token(path=None):
+    try:
+        with open(TOKEN_PATH if path is None else path, "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+# Empty until __main__ validates it; importing this module (tests) must not
+# raise. An empty token can never authenticate anything: _auth_ok() returns
+# False up front rather than comparing against "".
+DEVICE_TOKEN = load_device_token()
 
 
 def gemini_api_key():
@@ -238,23 +251,38 @@ def unread_count(conn):
 
 def sweep_expired_leases(conn):
     now = time.time()
+    cutoff = now - LEASE_SECS
     rows = conn.execute(
         "SELECT id, attempts FROM jobs WHERE state='claimed' AND claimed_at < ?",
-        (now - LEASE_SECS,),
+        (cutoff,),
     ).fetchall()
+    changed = False
     for row in rows:
+        # Conditional on the same lease that was observed: if another
+        # writer already completed/re-queued/re-claimed the row between
+        # the SELECT and this UPDATE, leave it alone.
         if row["attempts"] >= MAX_ATTEMPTS:
-            conn.execute(
-                "UPDATE jobs SET state='failed', error='lease expired, attempts exhausted', updated_at=? WHERE id=?",
-                (now, row["id"]),
+            cur = conn.execute(
+                "UPDATE jobs SET state='failed', error='lease expired, attempts exhausted', updated_at=? "
+                "WHERE id=? AND state='claimed' AND claimed_at < ?",
+                (now, row["id"], cutoff),
             )
         else:
-            conn.execute(
-                "UPDATE jobs SET state='queued', worker=NULL, claimed_at=NULL, updated_at=? WHERE id=?",
-                (now, row["id"]),
+            cur = conn.execute(
+                "UPDATE jobs SET state='queued', worker=NULL, claimed_at=NULL, updated_at=? "
+                "WHERE id=? AND state='claimed' AND claimed_at < ?",
+                (now, row["id"], cutoff),
             )
-    if rows:
+        if cur.rowcount:
+            changed = True
+    if changed:
         conn.commit()
+    elif rows:
+        # 条件付きUPDATEが全滅した (他writerが先に状態を変えた) 場合でも、
+        # no-op UPDATE は暗黙の書き込みトランザクションを開いたままにする。
+        # commit/rollback で閉じないと、リクエスト終了まで書き込みロックを
+        # 握り続け、他のwriterを busy_timeout まで待たせる。
+        conn.rollback()
 
 
 def job_view(row):
@@ -331,6 +359,7 @@ def issue_live_token():
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 10
 
     def log_message(self, fmt, *args):  # keep logs free of headers/credentials
         pass
@@ -379,10 +408,15 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _auth_ok(self):
+        if not DEVICE_TOKEN:
+            return False
         header = self.headers.get("Authorization", "")
         if not header.startswith("Bearer "):
             return False
-        return compare_digest(header[7:].strip(), DEVICE_TOKEN)
+        # HTTPヘッダはlatin-1で復号されるため、strのcompare_digestが
+        # 非ASCIIでTypeErrorにならないようbytesへ戻して比較する。
+        supplied = header[7:].strip().encode("latin-1", "replace")
+        return compare_digest(supplied, DEVICE_TOKEN.encode("utf-8"))
 
     def _prime_body(self):
         """Read a POST body once, up front (cached per request).
@@ -399,10 +433,12 @@ class Handler(BaseHTTPRequestHandler):
         self._body_primed = True
         self._body_cache = {}
         self._body_error = None
+        self._body_fatal = False
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             self._body_error = BadBody("invalid Content-Length")
+            self._body_fatal = True
             self.close_connection = True
             return
         if self.headers.get("Transfer-Encoding"):
@@ -410,12 +446,22 @@ class Handler(BaseHTTPRequestHandler):
             # be consumed safely: answer and close rather than leave bytes
             # that would be parsed as the start of the next request.
             self._body_error = BadBody("chunked bodies are not supported")
+            self._body_fatal = True
+            self.close_connection = True
+            return
+        if length < 0:
+            # rfile.read(-1) would block until EOF instead of reading a
+            # body; a negative length is a framing error, not a drainable
+            # request.
+            self._body_error = BadBody("invalid Content-Length")
+            self._body_fatal = True
             self.close_connection = True
             return
         if length == 0:
             return
         if length > MAX_JSON_BODY:
             self._body_error = BadBody("body too large")
+            self._body_fatal = True
             self.close_connection = True
             return
         raw = self.rfile.read(length)
@@ -472,9 +518,16 @@ class Handler(BaseHTTPRequestHandler):
         self._body_primed = False
         self._body_cache = {}
         self._body_error = None
+        self._body_fatal = False
         if method == "POST" and path != "/voice/utterance":
             self._prime_body()
+        if getattr(self, "_body_fatal", False):
+            raise self._body_error
         if not self._auth_ok():
+            # Close rather than risk an unread body (e.g. /voice/utterance,
+            # which is excluded from priming) desyncing the next keep-alive
+            # request on this connection.
+            self.close_connection = True
             return self._send(401, {"error": "unauthorized"})
 
         if method == "POST" and path == "/diag":
@@ -544,8 +597,8 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     length = int(self.headers.get("Content-Length") or 0)
                 except ValueError:
-                    length = 0
-                if length == 0 or length > 20 * 1024 * 1024:
+                    length = -1
+                if length <= 0 or length > 20 * 1024 * 1024:
                     self.close_connection = True
                     return self._send(400, {"error": "audio body missing or too large"})
                 audio_bytes = self.rfile.read(length)
@@ -689,28 +742,66 @@ class Handler(BaseHTTPRequestHandler):
                         return self._send(409, {"error": f"cannot complete from state {row['state']}"})
                     data = self._body()
                     result_id = uuid.uuid4().hex[:16]
-                    conn.execute(
-                        "UPDATE jobs SET state='done', result=?, result_id=?, result_read=0, updated_at=? WHERE id=?",
+                    # Atomic transition: only one concurrent complete/fail
+                    # can win from state='claimed'; the loser gets 409.
+                    cur = conn.execute(
+                        "UPDATE jobs SET state='done', result=?, result_id=?, result_read=0, updated_at=? WHERE id=? AND state='claimed'",
                         (json.dumps(data.get("result", {}), ensure_ascii=False), result_id, now, job_id),
                     )
                     conn.commit()
+                    if cur.rowcount == 0:
+                        latest = conn.execute(
+                            "SELECT state FROM jobs WHERE id=?", (job_id,)).fetchone()
+                        state = latest["state"] if latest else "gone"
+                        return self._send(409, {"error": f"cannot complete from state {state}"})
                 elif action == "fail":
                     if row["state"] != "claimed":
                         return self._send(409, {"error": f"cannot fail from state {row['state']}"})
                     data = self._body()
-                    conn.execute(
-                        "UPDATE jobs SET state='failed', error=?, updated_at=? WHERE id=?",
+                    cur = conn.execute(
+                        "UPDATE jobs SET state='failed', error=?, updated_at=? WHERE id=? AND state='claimed'",
                         (str(data.get("error", "failed"))[:500], now, job_id),
                     )
                     conn.commit()
+                    if cur.rowcount == 0:
+                        latest = conn.execute(
+                            "SELECT state FROM jobs WHERE id=?", (job_id,)).fetchone()
+                        state = latest["state"] if latest else "gone"
+                        return self._send(409, {"error": f"cannot fail from state {state}"})
                 elif action == "cancel":
-                    if row["state"] == "queued":
-                        conn.execute(
-                            "UPDATE jobs SET state='cancelled', updated_at=? WHERE id=?", (now, job_id))
-                    elif row["state"] == "claimed":
-                        conn.execute(
-                            "UPDATE jobs SET cancel_requested=1, updated_at=? WHERE id=?", (now, job_id))
-                    conn.commit()
+                    # State-conditional updates with a bounded retry: the
+                    # row read above may be stale if another writer raced
+                    # us, so never overwrite the newer state.
+                    for _ in range(2):
+                        cur_row = conn.execute(
+                            "SELECT state FROM jobs WHERE id=?", (job_id,)).fetchone()
+                        if not cur_row:
+                            return self._send(404, {"error": "job not found"})
+                        cur_state = cur_row["state"]
+                        if cur_state == "queued":
+                            cur = conn.execute(
+                                "UPDATE jobs SET state='cancelled', updated_at=? WHERE id=? AND state='queued'",
+                                (now, job_id),
+                            )
+                            conn.commit()
+                            if cur.rowcount:
+                                break
+                            continue
+                        if cur_state == "claimed":
+                            cur = conn.execute(
+                                "UPDATE jobs SET cancel_requested=1, updated_at=? WHERE id=? AND state='claimed'",
+                                (now, job_id),
+                            )
+                            conn.commit()
+                            if cur.rowcount:
+                                break
+                            continue
+                        break
+                    else:
+                        latest = conn.execute(
+                            "SELECT state FROM jobs WHERE id=?", (job_id,)).fetchone()
+                        state = latest["state"] if latest else "gone"
+                        return self._send(409, {"error": f"cannot cancel from state {state}"})
                 else:
                     return self._send(404, {"error": "unknown action"})
                 row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -764,6 +855,8 @@ class Handler(BaseHTTPRequestHandler):
                 pass
         except (BrokenPipeError, ConnectionResetError):
             pass
+        except (TimeoutError, OSError):
+            self.close_connection = True
         except Exception as exc:  # never leave a keep-alive request hanging
             try:
                 self._send(500, {"error": f"internal: {type(exc).__name__}"})
@@ -772,6 +865,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    if not DEVICE_TOKEN:
+        raise SystemExit(f"device token is empty or missing: {TOKEN_PATH}")
     init_db()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"voice backend listening on {HOST}:{PORT}", flush=True)

@@ -3,7 +3,11 @@
 (~1.2 s excerpt) followed by continuous SILENT frames at realtime pace,
 NO audioStreamEnd. Question: does the server VAD close the turn and
 respond, like it must during a phone call?"""
-import asyncio, base64, json, subprocess, sys
+import asyncio
+import base64
+import json
+import subprocess
+import sys
 
 import websockets
 import websockets.client as _ws_client

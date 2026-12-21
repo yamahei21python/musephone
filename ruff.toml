@@ -1,0 +1,10 @@
+[lint]
+select = ["E4", "E7", "E9", "F"]
+
+[lint.per-file-ignores]
+"phone-call/dsp.py" = ["E402", "F401", "F403"]
+"phone-call/wire.py" = ["E402", "F401"]
+"phone-call/audio_relay.py" = ["E402"]
+"phone-call/pi_ssh.py" = ["E402", "F401"]
+"phone-call/link_direct.py" = ["E402", "F401"]
+"phone-call/android_control.py" = ["F401"]

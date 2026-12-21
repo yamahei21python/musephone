@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Muse Watch</string>
+    <string name="service_label">Muse Watch</string>
+    <string name="service_description">Museアプリの画面変化を監視し、生成状態をstate.jsonに書き出します。外部送信はしません。</string>
+</resources>
